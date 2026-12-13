@@ -101,7 +101,7 @@ func TestComputerNetworkProfiles(t *testing.T) {
 		t.Run("network="+network, func(t *testing.T) {
 			input := computerNetworkInputForTest(t)
 			setComputerNetworkForTest(t, &input.Workload, network)
-			spec, err := buildRuntimeSpec(context.Background(), input, goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.7", "seccomp-linux-amd64.json")))
+			spec, err := buildRuntimeSpec(context.Background(), input, goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.8", "seccomp-linux-amd64.json")))
 			if err != nil {
 				t.Fatal(err)
 			}
