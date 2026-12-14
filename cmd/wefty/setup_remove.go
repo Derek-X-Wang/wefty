@@ -33,6 +33,10 @@ type setupManifest struct {
 	History          *plainHistory         `json:"history,omitempty"`
 	Role             serviceplan.Role      `json:"role,omitempty"`
 	InstalledVersion string                `json:"installed_version,omitempty"`
+	InstallSource    string                `json:"install_source,omitempty"`
+	ReleaseCommit    string                `json:"release_commit,omitempty"`
+	ManifestSHA256   string                `json:"manifest_sha256,omitempty"`
+	SigningKeyID     string                `json:"signing_key_id,omitempty"`
 	UpgradeSource    bool                  `json:"upgrade_source,omitempty"`
 	Version          int                   `json:"version"`
 	Files            map[string]string     `json:"files"`

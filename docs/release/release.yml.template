@@ -1,0 +1,266 @@
+# INACTIVE RELEASE WORKFLOW TEMPLATE (Gate 2 / Gate 3 blueprint).
+#
+# This file intentionally lives OUTSIDE `.github/workflows/` so GitHub Actions
+# cannot trigger or execute it in Gate 1. Activating it requires separate owner
+# approval in Gate 2 (after generating the real Ed25519 release + offline
+# recovery keys, configuring GitHub Environments `release-macos-signing` and
+# `release-publish` with required reviewer + `v*` tag policy, and enabling `v*`
+# tag protection / immutable release rules).
+#
+# When activated in Gate 2, copy to `.github/workflows/release.yml`.
+
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  verify-tag:
+    name: verify-tag
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Verify strict SemVer tag on main and run release gates
+        env:
+          TAG: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s\n' "$TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$'; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$COMMIT_SHA" refs/remotes/origin/main
+          test -z "$(gofmt -l .)"
+          bash scripts/check-fabric-boundary.sh
+          go vet ./...
+          go test -count=1 ./internal/releaseverify/... ./internal/releasepkg/...
+
+  build-linux:
+    name: build-linux / ${{ matrix.arch }}
+    needs: [verify-tag]
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Build and package Linux release archive
+        env:
+          TAG: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          out_dir="${RUNNER_TEMP}/release-archives"
+          mkdir -p "$out_dir"
+          go run ./scripts/release-tool build-target \
+            --repo-root . \
+            --tag "$TAG" \
+            --commit "$COMMIT_SHA" \
+            --goos linux \
+            --goarch "$TARGET_ARCH" \
+            --out-dir "$out_dir"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/release-archives/*.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+
+  build-macos:
+    name: build-macos
+    needs: [verify-tag]
+    environment: release-macos-signing
+    permissions:
+      contents: read
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Build, Developer ID sign, notarize, and package macOS archives
+        env:
+          TAG: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_DEVELOPER_ID_CERT_P12_B64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12_B64 }}
+          APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          APPLE_NOTARY_KEY_P8_B64: ${{ secrets.APPLE_NOTARY_KEY_P8_B64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          test -n "$APPLE_TEAM_ID"
+          keychain="${RUNNER_TEMP}/wefty-sign.keychain-db"
+          keychain_pw="$(openssl rand -hex 24)"
+          p12_file="${RUNNER_TEMP}/cert.p12"
+          p8_file="${RUNNER_TEMP}/notary.p8"
+          out_dir="${RUNNER_TEMP}/release-archives"
+          mkdir -p "$out_dir"
+          printf '%s' "$APPLE_DEVELOPER_ID_CERT_P12_B64" | base64 --decode > "$p12_file"
+          printf '%s' "$APPLE_NOTARY_KEY_P8_B64" | base64 --decode > "$p8_file"
+          chmod 600 "$p12_file" "$p8_file"
+          security create-keychain -p "$keychain_pw" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_pw" "$keychain"
+          security import "$p12_file" -P "$APPLE_DEVELOPER_ID_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$keychain_pw" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          identity="$(security find-identity -v -p codesigning "$keychain" | awk -F'"' '/Developer ID Application:/{print $2; exit}')"
+          test -n "$identity"
+          for target_arch in arm64 amd64; do
+            bin_dir="${RUNNER_TEMP}/darwin-${target_arch}"
+            mkdir -p "$bin_dir"
+            CGO_ENABLED=0 GOOS=darwin GOARCH="$target_arch" GOFLAGS="" \
+              go build -trimpath -buildvcs=false \
+              -ldflags="-s -w -buildid= -X main.version=${TAG} -X main.commit=${COMMIT_SHA}" \
+              -o "${bin_dir}/" ./cmd/wefty ./cmd/wefty-l1 ./cmd/wefty-l3 ./cmd/wefty-agent
+            for bin in wefty wefty-l1 wefty-l3 wefty-agent; do
+              codesign --force --options runtime --timestamp \
+                --identifier "dev.wefty.${bin}" \
+                --keychain "$keychain" \
+                --sign "$identity" \
+                "${bin_dir}/${bin}"
+            done
+            notary_zip="${RUNNER_TEMP}/darwin-${target_arch}.zip"
+            ditto -c -k --keepParent "$bin_dir" "$notary_zip"
+            xcrun notarytool submit "$notary_zip" \
+              --key "$p8_file" \
+              --key-id "$APPLE_NOTARY_KEY_ID" \
+              --issuer "$APPLE_NOTARY_ISSUER_ID" \
+              --wait --timeout 20m
+            for bin in wefty wefty-l1 wefty-l3 wefty-agent; do
+              codesign --verify --strict --verbose=2 "${bin_dir}/${bin}"
+            done
+            go run ./scripts/release-tool build-target \
+              --repo-root . \
+              --tag "$TAG" \
+              --commit "$COMMIT_SHA" \
+              --goos darwin \
+              --goarch "$target_arch" \
+              --prebuilt-dir "$bin_dir" \
+              --apple-notarized \
+              --apple-team-id "$APPLE_TEAM_ID" \
+              --out-dir "$out_dir"
+          done
+      - name: Destroy ephemeral signing keychain and key files
+        if: always()
+        run: |
+          security delete-keychain "${RUNNER_TEMP}/wefty-sign.keychain-db" >/dev/null 2>&1 || true
+          rm -f "${RUNNER_TEMP}/cert.p12" "${RUNNER_TEMP}/notary.p8"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-darwin
+          path: ${{ runner.temp }}/release-archives/*.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+
+  sign-and-draft-release:
+    name: sign-and-draft-release
+    needs: [build-linux, build-macos]
+    environment: release-publish
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/all-archives
+      - name: Assemble signed manifest and create DRAFT GitHub Release
+        env:
+          TAG: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          RELEASE_SIGNING_KEY_ID: ${{ vars.RELEASE_SIGNING_KEY_ID }}
+          RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          key_file="${RUNNER_TEMP}/release_signing_ed25519"
+          out_dir="${RUNNER_TEMP}/release-out"
+          mkdir -p "$out_dir"
+          printf '%s\n' "$RELEASE_SIGNING_PRIVATE_KEY" > "$key_file"
+          chmod 600 "$key_file"
+          trap 'rm -f "$key_file"' EXIT
+          go run ./scripts/release-tool assemble \
+            --repo-root . \
+            --tag "$TAG" \
+            --commit "$COMMIT_SHA" \
+            --archives-dir "${RUNNER_TEMP}/all-archives" \
+            --out-dir "$out_dir" \
+            --key-id "$RELEASE_SIGNING_KEY_ID" \
+            --private-key-file "$key_file" \
+            --require-full-matrix \
+            --apple-notarized-darwin \
+            --apple-team-id "$APPLE_TEAM_ID" \
+            --install-template install.sh
+          prerelease_flag=""
+          if printf '%s\n' "$TAG" | grep -q '-'; then
+            prerelease_flag="--prerelease"
+          fi
+          notes_file="${RUNNER_TEMP}/release-notes.md"
+          {
+            printf '## Wefty %s\n\n' "$TAG"
+            printf 'Commit: `%s`\n\n' "$COMMIT_SHA"
+            printf '### SHA-256 Checksums\n\n```\n'
+            cat "$out_dir/SHA256SUMS"
+            printf '```\n'
+          } > "$notes_file"
+          # Draft ONLY: owner verifies remote bytes before publishing manually.
+          # shellcheck disable=SC2086
+          gh release create "$TAG" \
+            --draft \
+            $prerelease_flag \
+            --verify-tag \
+            --title "Wefty $TAG" \
+            --notes-file "$notes_file" \
+            "$out_dir"/*.tar.gz \
+            "$out_dir/wefty-release-manifest.json" \
+            "$out_dir/wefty-release-manifest.json.sig" \
+            "$out_dir/SHA256SUMS" \
+            "$out_dir/install.sh"

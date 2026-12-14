@@ -327,7 +327,11 @@ func runFleetUpgrade(ctx context.Context, host setupHost, paths setupPaths, role
 	if err != nil {
 		return report, err
 	}
-	for _, path := range []string{paths.data, filepath.Join(paths.data, upgradeSourceName)} {
+	checkPaths := []string{paths.data}
+	if upgradeUsesSource(op) {
+		checkPaths = append(checkPaths, filepath.Join(paths.data, upgradeSourceName))
+	}
+	for _, path := range checkPaths {
 		if info, err := os.Lstat(path); err == nil && (!info.IsDir() || info.Mode()&os.ModeSymlink != 0) {
 			return report, fmt.Errorf("upgrade source path %s must be a real folder", path)
 		} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -358,14 +362,23 @@ func runFleetUpgrade(ctx context.Context, host setupHost, paths setupPaths, role
 	}
 	prep, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
-	commit, err := fetchUpgradeSource(prep, op, paths, source, loginPATH, warnings)
-	if err != nil {
-		return report, fmt.Errorf("upgrade fetch failed; %s: %w", upgradeStackUnchanged, err)
-	}
-	if err := op.build(prep, source, dest, commit, loginPATH); err != nil {
-		return report, fmt.Errorf("upgrade build failed; %s: %w", upgradeStackUnchanged, err)
-	}
 	names := fleetUpgradeBinaries(plan)
+	var commit string
+	var releaseMeta releaseReceiptMeta
+	if upgradeUsesSource(op) {
+		commit, err = fetchUpgradeSource(prep, op, paths, source, loginPATH, warnings)
+		if err != nil {
+			return report, fmt.Errorf("upgrade fetch failed; %s: %w", upgradeStackUnchanged, err)
+		}
+		if err := op.build(prep, source, dest, commit, loginPATH); err != nil {
+			return report, fmt.Errorf("upgrade build failed; %s: %w", upgradeStackUnchanged, err)
+		}
+	} else {
+		commit, releaseMeta, err = prepareReleaseUpgrade(prep, host, op, paths, stage, source, dest, names, warnings)
+		if err != nil {
+			return report, fmt.Errorf("upgrade release verification failed; %s: %w", upgradeStackUnchanged, err)
+		}
+	}
 	digests := map[string]string{}
 	for _, name := range names {
 		digest, err := executableDigest(filepath.Join(dest, name))
@@ -664,7 +677,19 @@ func runFleetUpgrade(ctx context.Context, host setupHost, paths setupPaths, role
 	for _, file := range files {
 		manifest.Files[filepath.Join(file.folder, file.name)] = payloadDigest(file.payload)
 	}
-	manifest.InstalledVersion, manifest.UpgradeSource = commit, true
+	manifest.InstalledVersion = commit
+	if upgradeUsesSource(op) {
+		manifest.UpgradeSource = true
+		manifest.InstallSource = "source"
+		manifest.ReleaseCommit = ""
+		manifest.ManifestSHA256 = ""
+		manifest.SigningKeyID = ""
+	} else {
+		manifest.InstallSource = releaseMeta.InstallSource
+		manifest.ReleaseCommit = releaseMeta.ReleaseCommit
+		manifest.ManifestSHA256 = releaseMeta.ManifestSHA256
+		manifest.SigningKeyID = releaseMeta.SigningKeyID
+	}
 	payload, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return report, err
@@ -742,7 +767,7 @@ func saveFleetUpgradeInstall(paths setupPaths, manager fleetServiceManager, file
 
 func recoverFleetUpgrade(ctx context.Context, host setupHost, op upgradeHost, paths setupPaths, role serviceplan.Role, plan serviceplan.Plan, profile connprofile.Profile, live, before []string, saved []setupFile, nodeStage bool, written map[string]string, stage, loginPATH string) error {
 	refuse := func(reason error) error {
-		return fmt.Errorf("fleet rollback refused; new binaries retained; live databases were not restored: %w; receipt refresh: %v; run the newly installed ~/.local/bin/wefty setup to repair forward", reason, refreshPartialUpgradeReceipt(paths, written))
+		return fmt.Errorf("fleet rollback refused; new binaries retained; live databases were not restored: %w; receipt refresh: %v; run the newly installed ~/.local/bin/wefty setup to repair forward", reason, refreshPartialUpgradeReceipt(paths, written, upgradeUsesSource(op)))
 	}
 	active, _, err := readFleetUpgradeInstall(paths, role)
 	if err != nil {

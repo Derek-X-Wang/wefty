@@ -20,6 +20,7 @@ import (
 	"github.com/Derek-X-Wang/wefty/fabric"
 	"github.com/Derek-X-Wang/wefty/fabric/local"
 	"github.com/Derek-X-Wang/wefty/internal/httpexchange"
+	"github.com/Derek-X-Wang/wefty/internal/releaseverify"
 	"github.com/Derek-X-Wang/wefty/internal/takeover"
 	"github.com/Derek-X-Wang/wefty/l1"
 	"github.com/Derek-X-Wang/wefty/l3"
@@ -41,6 +42,7 @@ type apiClients struct {
 	servicePerson fabric.Fabric
 	wait          func(context.Context, time.Duration) error
 	seatWaitNow   func() time.Time
+	updateClient  *releaseverify.Client
 }
 
 type apiClient struct {

@@ -77,7 +77,10 @@ func policyForNode(policies map[string]l1.NodePolicy, nodeID string) l1.NodePoli
 	return policy
 }
 
-var version = "dev"
+var (
+	version = "dev"
+	commit  = ""
+)
 
 func main() {
 	if err := run(); err != nil {

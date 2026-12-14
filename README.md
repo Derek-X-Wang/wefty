@@ -47,11 +47,15 @@ needs.
 | 2. Build or upgrade | Access to github.com | You | Not checked; a failed upgrade fetch leaves the installed stack unchanged |
 | 3. Your own work | go, node, gh, claude, codex, and other tools your agents use | You | Doctor warning only; wefty does not need them |
 
-- There are no releases yet. `wefty upgrade` fetches `main` from GitHub and
-  builds it on each machine, so every machine needs layer 2
-  ([#1726](https://github.com/Derek-X-Wang/wefty/issues/1726) tracks signed
-  releases). An older Go can download the needed version itself when
-  `GOTOOLCHAIN` allows it (`auto` is the default).
+- Signed release verification, packaging, `install.sh`, and advisory update
+  checks (`#1726`) are implemented in source (`docs/contracts/release-verification.md`),
+  while production signing keys and the first real GitHub Release wait for
+  owner Gate 2–4 authorization. Until the first signed release is published,
+  use the explicit developer routes `wefty upgrade --from-source` or
+  `wefty upgrade --commit <SHA>` (which need layer 2). Once signed releases
+  are published, default `wefty upgrade` and `wefty upgrade --version <tag>`
+  require neither `go` nor `git`. An older Go can download the needed version
+  itself for source builds when `GOTOOLCHAIN` allows it (`auto` is the default).
 - Doctor and upgrade look for tools on the node agent's recorded login-shell
   `PATH`. After you install a tool, run `wefty setup` again.
 - Wefty checks these host settings but never changes them. On the fleet

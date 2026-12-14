@@ -20,6 +20,7 @@ import (
 	"github.com/Derek-X-Wang/wefty/fabric/local"
 	"github.com/Derek-X-Wang/wefty/internal/connprofile"
 	"github.com/Derek-X-Wang/wefty/internal/fabricconfig"
+	"github.com/Derek-X-Wang/wefty/internal/releaseverify"
 	"github.com/Derek-X-Wang/wefty/internal/serviceplan"
 	"github.com/Derek-X-Wang/wefty/internal/systemduser"
 	"github.com/Derek-X-Wang/wefty/runner/ocicontrol"
@@ -325,6 +326,13 @@ func runFleetDoctor(ctx context.Context, host setupHost, options globalOptions, 
 			report.Healthy = healthy
 		})
 	}
+	appendDoctorUpdateCheck(budget, host, paths, &report, func(check, severity, detail, fix string) {
+		healthy := report.Healthy
+		add(check, severity, detail, fix)
+		// Update availability and unverified update checks are strictly advisory:
+		// doctor never fails health or exits non-zero because of an update check.
+		report.Healthy = healthy
+	})
 	// Policy evidence is independent of the local healthy verdict. Missing deny
 	// proof is expected until the attended run; it is never a verified denial.
 	report.PolicyEvidence = []setupReadinessCheck{
@@ -598,4 +606,39 @@ func doctorLinuxLingering(ctx context.Context, host setupHost, add func(string, 
 		}
 	}
 	add("lingering", severity, detail, fix)
+}
+
+func appendDoctorUpdateCheck(ctx context.Context, host setupHost, paths setupPaths, report *plainDoctorReport, add func(string, string, string, string)) {
+	client := host.updateClient
+	if client == nil {
+		client = releaseverify.DefaultClient()
+		if host.goos != "" {
+			client.GOOS = host.goos
+		}
+	}
+	current := installedStackVersion(paths.nodeConfig)
+	res := checkUpdateAdvisory(ctx, paths.config, client, current, time.Now().UTC(), updateCheckStatusLimit)
+	report.UpdateCheck = &res
+	switch res.State {
+	case updateStateAvailable:
+		add("wefty-update", "warning",
+			fmt.Sprintf("newer signed release %s is available (installed %s)", res.LatestVersion, res.CurrentVersion),
+			fmt.Sprintf("run `wefty upgrade --version %s` (control plane first, then joining machines)", res.LatestVersion))
+	case updateStateUpToDate:
+		add("wefty-update", "ok",
+			fmt.Sprintf("installed version %s is up to date (verified %s)", res.CurrentVersion, res.LatestVersion), "")
+	case updateStateNonReleaseBuild:
+		add("wefty-update", "ok",
+			fmt.Sprintf("Informational: running non-release build (%s); latest verified release is %s", res.CurrentVersion, res.LatestVersion), "")
+	case updateStateDisabled:
+		add("wefty-update", "ok",
+			fmt.Sprintf("Informational: release update check disabled (%s=1)", updateCheckNoEnv), "")
+	default:
+		reason := res.Reason
+		if reason == "" {
+			reason = "unknown"
+		}
+		add("wefty-update", "ok",
+			fmt.Sprintf("Informational: release update check unverified (%s); never assumed up to date", reason), "")
+	}
 }

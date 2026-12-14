@@ -20,7 +20,10 @@ import (
 	"github.com/Derek-X-Wang/wefty/l3"
 )
 
-var version = "dev"
+var (
+	version = "dev"
+	commit  = ""
+)
 
 func main() {
 	if err := run(); err != nil {

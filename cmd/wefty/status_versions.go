@@ -37,7 +37,7 @@ func nodeVersionWarnings(nodes l1.NodeList) []statusReason {
 		}
 		detail = append(detail, fmt.Sprintf("%s (%s)", node.NodeID, version))
 	}
-	return []statusReason{{Code: "agent_version_mismatch", Detail: "Node agent versions differ: " + strings.Join(detail, ", ") + ". Control-plane version is unavailable; upgrade each machine to the same commit."}}
+	return []statusReason{{Code: "agent_version_mismatch", Detail: "Node agent versions differ: " + strings.Join(detail, ", ") + ". Control-plane version is unavailable; upgrade each machine to the same version."}}
 }
 
 func fleetUpgradeVersionWarnings(ctx context.Context, host setupHost, paths setupPaths, p connprofile.Profile, commit string) ([]statusReason, error) {
