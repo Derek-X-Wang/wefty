@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -255,28 +256,27 @@ func runVerify(ctx context.Context, args []string) error {
 	if _, err := releaseverify.VerifySSHSig(rawManifest, rawSig, trusted, manifest.KeyID, time.Now()); err != nil {
 		return err
 	}
-	for platform := range manifest.Targets {
-		goos, goarch, _ := strings.Cut(platform, "/")
-		if _, err := releaseverify.ValidateManifest(manifest, releaseverify.ManifestValidationOptions{
-			ExpectedRepo:    *repoSlug,
-			ExpectedTag:     *tag,
-			DownloadBaseURL: *downloadBase,
-			AllowTestOnly:   *allowTest,
-			GOOS:            goos,
-			GOARCH:          goarch,
-		}); err != nil {
-			return fmt.Errorf("target %s: %w", platform, err)
-		}
+	if err := releaseverify.ValidateAllManifestTargets(manifest, releaseverify.ManifestValidationOptions{
+		ExpectedRepo:    *repoSlug,
+		ExpectedTag:     *tag,
+		DownloadBaseURL: *downloadBase,
+		AllowTestOnly:   *allowTest,
+	}); err != nil {
+		return err
 	}
 
-	if *verifyMatrix {
-		if err := verifyTargetsAndRolesOverLoopback(ctx, *dir, *repoSlug, *tag, trusted, *allowTest, *verifyNegative); err != nil {
+	ranMatrix := false
+	ranNegativeControls := false
+	if *verifyMatrix || *verifyNegative {
+		var err error
+		ranMatrix, ranNegativeControls, err = verifyOverLoopback(ctx, *dir, *repoSlug, *tag, trusted, *allowTest, *verifyMatrix, *verifyNegative)
+		if err != nil {
 			return err
 		}
 	}
 
 	fmt.Printf("verified %s (%d targets, key_id=%s, test_only=%t, matrix_e2e=%t, negative_controls=%t)\n",
-		manifest.Tag, len(manifest.Targets), manifest.KeyID, manifest.TestOnly, *verifyMatrix, *verifyNegative)
+		manifest.Tag, len(manifest.Targets), manifest.KeyID, manifest.TestOnly, ranMatrix, ranNegativeControls)
 	return nil
 }
 
@@ -430,18 +430,18 @@ func runVerifyNative(ctx context.Context, args []string) error {
 	return nil
 }
 
-func verifyTargetsAndRolesOverLoopback(ctx context.Context, assembledDir, repoSlug, tag string, trusted []releaseverify.TrustedKey, allowTest, runNegatives bool) error {
+func verifyOverLoopback(ctx context.Context, assembledDir, repoSlug, tag string, trusted []releaseverify.TrustedKey, allowTest, runMatrix, runNegatives bool) (bool, bool, error) {
 	rawManifest, err := os.ReadFile(filepath.Join(assembledDir, releaseverify.ManifestFilename))
 	if err != nil {
-		return err
+		return false, false, err
 	}
 	rawSig, err := os.ReadFile(filepath.Join(assembledDir, releaseverify.ManifestSignatureFilename))
 	if err != nil {
-		return err
+		return false, false, err
 	}
 	manifest, err := releaseverify.ParseManifestStrictly(rawManifest)
 	if err != nil {
-		return err
+		return false, false, err
 	}
 
 	// Re-sign an isolated copy bound to our local loopback server URL using an
@@ -450,11 +450,11 @@ func verifyTargetsAndRolesOverLoopback(ctx context.Context, assembledDir, repoSl
 	// real archives produced by the matrix.
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		return err
+		return false, false, err
 	}
 	sshPub, err := ssh.NewPublicKey(pub)
 	if err != nil {
-		return err
+		return false, false, err
 	}
 	loopbackKey := releaseverify.TrustedKey{
 		ID:        "wefty-loopback-verify",
@@ -478,84 +478,100 @@ func verifyTargetsAndRolesOverLoopback(ctx context.Context, assembledDir, repoSl
 	loopManifest := manifest
 	loopManifest.KeyID = loopbackKey.ID
 	loopManifest.Targets = make(map[string]releaseverify.TargetAsset, len(manifest.Targets))
-	for platform, target := range manifest.Targets {
+	manifestPlatforms := make([]string, 0, len(manifest.Targets))
+	for platform := range manifest.Targets {
+		manifestPlatforms = append(manifestPlatforms, platform)
+	}
+	sort.Strings(manifestPlatforms)
+	for _, platform := range manifestPlatforms {
+		target := manifest.Targets[platform]
 		target.URL = releaseverify.FixedTagAssetURL(srv.URL+"/download", tag, target.Archive)
 		loopManifest.Targets[platform] = target
 		archiveBytes, readErr := os.ReadFile(filepath.Join(assembledDir, target.Archive))
 		if readErr != nil {
-			return fmt.Errorf("read %s: %w", target.Archive, readErr)
+			return false, false, fmt.Errorf("read %s: %w", target.Archive, readErr)
 		}
 		assets["/download/"+tag+"/"+target.Archive] = archiveBytes
 	}
 	loopRawManifest, err := json.MarshalIndent(loopManifest, "", "  ")
 	if err != nil {
-		return err
+		return false, false, err
 	}
 	loopRawManifest = append(loopRawManifest, '\n')
 	loopSig, err := releaseverify.SignSSHSig(priv, loopRawManifest)
 	if err != nil {
-		return err
+		return false, false, err
 	}
 	assets["/download/"+tag+"/"+releaseverify.ManifestFilename] = loopRawManifest
 	assets["/download/"+tag+"/"+releaseverify.ManifestSignatureFilename] = loopSig
 
 	// Confirm original manifest signature also verified against caller's trusted key.
 	if _, err := releaseverify.VerifySSHSig(rawManifest, rawSig, trusted, manifest.KeyID, time.Now()); err != nil {
-		return err
+		return false, false, err
 	}
 
 	tmp, err := os.MkdirTemp("", "wefty-matrix-verify-*")
 	if err != nil {
-		return err
+		return false, false, err
 	}
 	defer os.RemoveAll(tmp)
 
-	for _, platform := range releaseverify.SupportedPlatforms {
-		if _, ok := loopManifest.Targets[platform]; !ok {
-			return fmt.Errorf("assembled matrix missing required platform %s", platform)
-		}
-		goos, goarch, _ := strings.Cut(platform, "/")
-		client := &releaseverify.Client{
-			Repo:              repoSlug,
-			DownloadBaseURL:   srv.URL + "/download",
-			Keys:              []releaseverify.TrustedKey{loopbackKey},
-			GOOS:              goos,
-			GOARCH:            goarch,
-			AllowTestOnly:     allowTest,
-			AllowLoopbackHTTP: true,
-		}
-		for _, role := range []struct {
-			name string
-			bins []string
-		}{
-			{"control-plane", releaseverify.AllReleaseBinaries},
-			{"join", []string{"wefty", "wefty-agent"}},
-		} {
-			stage := filepath.Join(tmp, goos+"-"+goarch+"-"+role.name)
-			binDir := filepath.Join(stage, "bins")
-			skillDir := filepath.Join(stage, "skills")
-			workDir := filepath.Join(stage, "work")
-			for _, d := range []string{binDir, skillDir, workDir} {
-				if err := os.MkdirAll(d, 0o700); err != nil {
-					return err
+	ranMatrix := false
+	if runMatrix {
+		for _, platform := range releaseverify.SupportedPlatforms {
+			if _, ok := loopManifest.Targets[platform]; !ok {
+				return false, false, fmt.Errorf("assembled matrix missing required platform %s", platform)
+			}
+			goos, goarch, _ := strings.Cut(platform, "/")
+			client := &releaseverify.Client{
+				Repo:              repoSlug,
+				DownloadBaseURL:   srv.URL + "/download",
+				Keys:              []releaseverify.TrustedKey{loopbackKey},
+				GOOS:              goos,
+				GOARCH:            goarch,
+				AllowTestOnly:     allowTest,
+				AllowLoopbackHTTP: true,
+			}
+			for _, role := range []struct {
+				name string
+				bins []string
+			}{
+				{"control-plane", releaseverify.AllReleaseBinaries},
+				{"join", []string{"wefty", "wefty-agent"}},
+			} {
+				stage := filepath.Join(tmp, goos+"-"+goarch+"-"+role.name)
+				binDir := filepath.Join(stage, "bins")
+				skillDir := filepath.Join(stage, "skills")
+				workDir := filepath.Join(stage, "work")
+				for _, d := range []string{binDir, skillDir, workDir} {
+					if err := os.MkdirAll(d, 0o700); err != nil {
+						return false, false, err
+					}
+				}
+				if _, err := client.DownloadAndStage(ctx, releaseverify.StageRequest{
+					Tag:              tag,
+					RequiredBinaries: role.bins,
+					BinariesDir:      binDir,
+					SkillsDir:        skillDir,
+					WorkDir:          workDir,
+				}); err != nil {
+					return false, false, fmt.Errorf("matrix verify %s (%s): %w", platform, role.name, err)
+				}
+				if err := assertRoleStagingContents(binDir, skillDir, role.name, role.bins); err != nil {
+					return false, false, fmt.Errorf("matrix verify %s (%s): %w", platform, role.name, err)
 				}
 			}
-			if _, err := client.DownloadAndStage(ctx, releaseverify.StageRequest{
-				Tag:              tag,
-				RequiredBinaries: role.bins,
-				BinariesDir:      binDir,
-				SkillsDir:        skillDir,
-				WorkDir:          workDir,
-			}); err != nil {
-				return fmt.Errorf("matrix verify %s (%s): %w", platform, role.name, err)
-			}
-			if err := assertRoleStagingContents(binDir, skillDir, role.name, role.bins); err != nil {
-				return fmt.Errorf("matrix verify %s (%s): %w", platform, role.name, err)
-			}
 		}
+		ranMatrix = true
 	}
 
+	ranNegatives := false
 	if runNegatives {
+		if len(manifestPlatforms) == 0 {
+			return ranMatrix, false, errors.New("cannot run negative controls on manifest with no targets")
+		}
+		negPlatform := manifestPlatforms[0]
+		negOS, negArch, _ := strings.Cut(negPlatform, "/")
 		makeStage := func(label string) (string, string, string, error) {
 			s := filepath.Join(tmp, "neg-"+label)
 			b, sk, w := filepath.Join(s, "bins"), filepath.Join(s, "skills"), filepath.Join(s, "work")
@@ -570,8 +586,8 @@ func verifyTargetsAndRolesOverLoopback(ctx context.Context, assembledDir, repoSl
 			Repo:              repoSlug,
 			DownloadBaseURL:   srv.URL + "/download",
 			Keys:              []releaseverify.TrustedKey{loopbackKey},
-			GOOS:              "linux",
-			GOARCH:            "amd64",
+			GOOS:              negOS,
+			GOARCH:            negArch,
 			AllowTestOnly:     allowTest,
 			AllowLoopbackHTTP: true,
 		}
@@ -585,28 +601,28 @@ func verifyTargetsAndRolesOverLoopback(ctx context.Context, assembledDir, repoSl
 		assets["/download/"+tag+"/"+releaseverify.ManifestFilename] = bytes.Replace(origManifest, []byte(manifest.Commit), []byte(tamperedCommit), 1)
 		b, sk, w, err := makeStage("tampered-manifest")
 		if err != nil {
-			return err
+			return ranMatrix, false, err
 		}
 		if _, err := negClient.DownloadAndStage(ctx, releaseverify.StageRequest{Tag: tag, RequiredBinaries: releaseverify.AllReleaseBinaries, BinariesDir: b, SkillsDir: sk, WorkDir: w}); err == nil {
-			return errors.New("negative control failed: tampered manifest was accepted")
+			return ranMatrix, false, errors.New("negative control failed: tampered manifest was accepted")
 		}
 		assets["/download/"+tag+"/"+releaseverify.ManifestFilename] = origManifest
 
 		// Negative 2: tampered archive fails SHA-256 before extraction.
-		archiveKey := "/download/" + tag + "/" + releaseverify.ArchiveName(tag, "linux", "amd64")
+		archiveKey := "/download/" + tag + "/" + releaseverify.ArchiveName(tag, negOS, negArch)
 		origArchive := assets[archiveKey]
 		corruptArchive := append([]byte(nil), origArchive...)
 		corruptArchive[len(corruptArchive)-1] ^= 0xff
 		assets[archiveKey] = corruptArchive
 		b, sk, w, err = makeStage("tampered-archive")
 		if err != nil {
-			return err
+			return ranMatrix, false, err
 		}
 		if _, err := negClient.DownloadAndStage(ctx, releaseverify.StageRequest{Tag: tag, RequiredBinaries: releaseverify.AllReleaseBinaries, BinariesDir: b, SkillsDir: sk, WorkDir: w}); err == nil {
-			return errors.New("negative control failed: tampered archive was accepted")
+			return ranMatrix, false, errors.New("negative control failed: tampered archive was accepted")
 		}
 		if entries, _ := os.ReadDir(b); len(entries) != 0 {
-			return errors.New("negative control failed: tampered archive extracted files")
+			return ranMatrix, false, errors.New("negative control failed: tampered archive extracted files")
 		}
 		assets[archiveKey] = origArchive
 
@@ -615,10 +631,10 @@ func verifyTargetsAndRolesOverLoopback(ctx context.Context, assembledDir, repoSl
 		wrongClient.Keys = trusted // different key than loopbackKey
 		b, sk, w, err = makeStage("wrong-key")
 		if err != nil {
-			return err
+			return ranMatrix, false, err
 		}
 		if _, err := wrongClient.DownloadAndStage(ctx, releaseverify.StageRequest{Tag: tag, RequiredBinaries: releaseverify.AllReleaseBinaries, BinariesDir: b, SkillsDir: sk, WorkDir: w}); err == nil {
-			return errors.New("negative control failed: untrusted key was accepted")
+			return ranMatrix, false, errors.New("negative control failed: untrusted key was accepted")
 		}
 
 		// Negative 4: signed manifest served under a mismatched requested tag fails identity validation.
@@ -630,10 +646,10 @@ func verifyTargetsAndRolesOverLoopback(ctx context.Context, assembledDir, repoSl
 		assets["/download/"+wrongTag+"/"+releaseverify.ManifestSignatureFilename] = loopSig
 		b, sk, w, err = makeStage("wrong-tag")
 		if err != nil {
-			return err
+			return ranMatrix, false, err
 		}
 		if _, err := negClient.DownloadAndStage(ctx, releaseverify.StageRequest{Tag: wrongTag, RequiredBinaries: releaseverify.AllReleaseBinaries, BinariesDir: b, SkillsDir: sk, WorkDir: w}); err == nil {
-			return errors.New("negative control failed: mismatched tag identity was accepted")
+			return ranMatrix, false, errors.New("negative control failed: mismatched tag identity was accepted")
 		}
 		delete(assets, "/download/"+wrongTag+"/"+releaseverify.ManifestFilename)
 		delete(assets, "/download/"+wrongTag+"/"+releaseverify.ManifestSignatureFilename)
@@ -644,14 +660,15 @@ func verifyTargetsAndRolesOverLoopback(ctx context.Context, assembledDir, repoSl
 		winClient.GOARCH = "amd64"
 		b, sk, w, err = makeStage("wrong-platform")
 		if err != nil {
-			return err
+			return ranMatrix, false, err
 		}
 		if _, err := winClient.DownloadAndStage(ctx, releaseverify.StageRequest{Tag: tag, RequiredBinaries: releaseverify.AllReleaseBinaries, BinariesDir: b, SkillsDir: sk, WorkDir: w}); err == nil {
-			return errors.New("negative control failed: unsupported windows/amd64 target was accepted")
+			return ranMatrix, false, errors.New("negative control failed: unsupported windows/amd64 target was accepted")
 		}
+		ranNegatives = true
 	}
 
-	return nil
+	return ranMatrix, ranNegatives, nil
 }
 
 func assertRoleStagingContents(binDir, skillDir, roleName string, wantBins []string) error {

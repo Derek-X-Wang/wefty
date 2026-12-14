@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -267,99 +268,157 @@ type ManifestValidationOptions struct {
 	GOARCH         string
 }
 
-// ValidateManifest checks all semantic invariants on a manifest whose signature
-// has already been verified.
-func ValidateManifest(m Manifest, opts ManifestValidationOptions) (TargetAsset, error) {
+// ValidateManifestMetadata validates all manifest-level schema, identity,
+// test_only, anti-downgrade, skill, and target-key invariants independently of
+// selecting a specific platform target. It rejects empty target sets and any
+// unsupported platform entries.
+func ValidateManifestMetadata(m Manifest, opts ManifestValidationOptions) error {
 	if m.SchemaVersion != ManifestSchemaVersion {
-		return TargetAsset{}, fmt.Errorf("unsupported release manifest schema_version %d (want %d)", m.SchemaVersion, ManifestSchemaVersion)
+		return fmt.Errorf("unsupported release manifest schema_version %d (want %d)", m.SchemaVersion, ManifestSchemaVersion)
 	}
 	if m.TestOnly && !opts.AllowTestOnly {
-		return TargetAsset{}, errors.New("refusing test_only release manifest in production mode")
+		return errors.New("refusing test_only release manifest in production mode")
 	}
 	expectedRepo := opts.ExpectedRepo
 	if expectedRepo == "" {
 		expectedRepo = DefaultRepo
 	}
 	if m.Repo != expectedRepo {
-		return TargetAsset{}, fmt.Errorf("release manifest repo %q does not match %q", m.Repo, expectedRepo)
+		return fmt.Errorf("release manifest repo %q does not match %q", m.Repo, expectedRepo)
 	}
 	if opts.ExpectedTag == "" {
-		return TargetAsset{}, errors.New("expected release tag must not be empty")
+		return errors.New("expected release tag must not be empty")
 	}
 	if m.Tag != opts.ExpectedTag || m.Version != opts.ExpectedTag {
-		return TargetAsset{}, fmt.Errorf("release manifest tag/version (%q/%q) does not match requested tag %q", m.Tag, m.Version, opts.ExpectedTag)
+		return fmt.Errorf("release manifest tag/version (%q/%q) does not match requested tag %q", m.Tag, m.Version, opts.ExpectedTag)
 	}
 	parsedVer, expectedChannel, err := parseReleaseTag(m.Tag, opts.AllowTestOnly)
 	if err != nil {
-		return TargetAsset{}, err
+		return err
 	}
 	if m.Channel != expectedChannel {
-		return TargetAsset{}, fmt.Errorf("release manifest channel %q disagrees with tag %q (want %q)", m.Channel, m.Tag, expectedChannel)
+		return fmt.Errorf("release manifest channel %q disagrees with tag %q (want %q)", m.Channel, m.Tag, expectedChannel)
 	}
 	if opts.RequireStable && m.Channel != "stable" {
-		return TargetAsset{}, fmt.Errorf("refusing non-stable release %q (channel %q) when stable channel is required", m.Tag, m.Channel)
+		return fmt.Errorf("refusing non-stable release %q (channel %q) when stable channel is required", m.Tag, m.Channel)
 	}
 	if !hex40Pattern.MatchString(m.Commit) {
-		return TargetAsset{}, fmt.Errorf("release manifest commit %q is not a valid 40-char lowercase hex SHA", m.Commit)
+		return fmt.Errorf("release manifest commit %q is not a valid 40-char lowercase hex SHA", m.Commit)
 	}
 	if strings.TrimSpace(m.KeyID) == "" {
-		return TargetAsset{}, errors.New("release manifest key_id must not be empty")
+		return errors.New("release manifest key_id must not be empty")
 	}
 	if opts.CurrentVersion != "" {
 		if currentVer, _, err := parseReleaseTag(opts.CurrentVersion, opts.AllowTestOnly); err == nil {
 			if CompareSemVer(parsedVer, currentVer) < 0 && !opts.AllowDowngrade {
-				return TargetAsset{}, fmt.Errorf("refusing downgrade from installed %s to %s (pass --version %s --allow-downgrade to override)", opts.CurrentVersion, m.Version, m.Version)
+				return fmt.Errorf("refusing downgrade from installed %s to %s (pass --version %s --allow-downgrade to override)", opts.CurrentVersion, m.Version, m.Version)
 			}
 		}
 	}
 	skillDigest, ok := m.Skills[SkillArchivePath]
 	if !ok {
-		return TargetAsset{}, fmt.Errorf("release manifest missing required skill entry %q", SkillArchivePath)
+		return fmt.Errorf("release manifest missing required skill entry %q", SkillArchivePath)
 	}
 	if err := validateFileDigest(SkillArchivePath, skillDigest); err != nil {
+		return err
+	}
+	if len(m.Targets) == 0 {
+		return errors.New("release manifest must contain at least one target")
+	}
+	platforms := make([]string, 0, len(m.Targets))
+	for platform := range m.Targets {
+		platforms = append(platforms, platform)
+	}
+	sort.Strings(platforms)
+	for _, platform := range platforms {
+		if strings.HasPrefix(platform, "windows/") {
+			return fmt.Errorf("release manifest contains unsupported Windows target %q", platform)
+		}
+		goos, goarch, ok := strings.Cut(platform, "/")
+		if !ok || !IsSupportedPlatform(goos, goarch) {
+			return fmt.Errorf("release manifest contains unsupported target %q (supported: %s)", platform, strings.Join(SupportedPlatforms, ", "))
+		}
+	}
+	return nil
+}
+
+// ValidateAllManifestTargets validates manifest metadata (independently of target
+// selection, rejecting empty target sets) and validates every target asset in the
+// manifest in deterministic sorted order.
+func ValidateAllManifestTargets(m Manifest, opts ManifestValidationOptions) error {
+	if err := ValidateManifestMetadata(m, opts); err != nil {
+		return err
+	}
+	platforms := make([]string, 0, len(m.Targets))
+	for platform := range m.Targets {
+		platforms = append(platforms, platform)
+	}
+	sort.Strings(platforms)
+	for _, platform := range platforms {
+		goos, goarch, _ := strings.Cut(platform, "/")
+		if err := validateTargetAsset(m, goos, goarch, m.Targets[platform], opts.DownloadBaseURL); err != nil {
+			return fmt.Errorf("target %s: %w", platform, err)
+		}
+	}
+	return nil
+}
+
+// ValidateManifest checks all semantic invariants on a manifest whose signature
+// has already been verified, and returns the validated target asset for opts.GOOS/opts.GOARCH.
+func ValidateManifest(m Manifest, opts ManifestValidationOptions) (TargetAsset, error) {
+	if err := ValidateManifestMetadata(m, opts); err != nil {
 		return TargetAsset{}, err
 	}
 	if !IsSupportedPlatform(opts.GOOS, opts.GOARCH) {
 		return TargetAsset{}, fmt.Errorf("unsupported platform %s/%s (supported: %s)", opts.GOOS, opts.GOARCH, strings.Join(SupportedPlatforms, ", "))
-	}
-	for platform := range m.Targets {
-		if strings.HasPrefix(platform, "windows/") {
-			return TargetAsset{}, fmt.Errorf("release manifest contains unsupported Windows target %q", platform)
-		}
 	}
 	targetKey := opts.GOOS + "/" + opts.GOARCH
 	target, ok := m.Targets[targetKey]
 	if !ok {
 		return TargetAsset{}, fmt.Errorf("release manifest does not contain target %q", targetKey)
 	}
-	expectedArchive := ArchiveName(m.Tag, opts.GOOS, opts.GOARCH)
-	if target.Archive != expectedArchive {
-		return TargetAsset{}, fmt.Errorf("release manifest archive %q for %s does not match expected %q", target.Archive, targetKey, expectedArchive)
+	if err := validateTargetAsset(m, opts.GOOS, opts.GOARCH, target, opts.DownloadBaseURL); err != nil {
+		return TargetAsset{}, err
 	}
-	downloadBase := opts.DownloadBaseURL
+	return target, nil
+}
+
+func validateTargetAsset(m Manifest, goos, goarch string, target TargetAsset, downloadBaseURL string) error {
+	targetKey := goos + "/" + goarch
+	expectedArchive := ArchiveName(m.Tag, goos, goarch)
+	if target.Archive != expectedArchive {
+		return fmt.Errorf("release manifest archive %q for %s does not match expected %q", target.Archive, targetKey, expectedArchive)
+	}
+	downloadBase := downloadBaseURL
 	if downloadBase == "" {
 		downloadBase = DefaultDownloadBaseURL
 	}
 	expectedURL := FixedTagAssetURL(downloadBase, m.Tag, target.Archive)
 	if target.URL != expectedURL {
-		return TargetAsset{}, fmt.Errorf("release manifest target URL %q does not match expected fixed-tag URL %q", target.URL, expectedURL)
+		return fmt.Errorf("release manifest target URL %q does not match expected fixed-tag URL %q", target.URL, expectedURL)
 	}
 	if err := validateFileDigest(target.Archive, FileDigest{SHA256: target.SHA256, Size: target.Size}); err != nil {
-		return TargetAsset{}, err
+		return err
 	}
-	if target.AppleNotarized && opts.GOOS == "darwin" && strings.TrimSpace(target.AppleTeamID) == "" {
-		return TargetAsset{}, errors.New("apple_notarized darwin target must specify apple_team_id")
+	if target.Size > MaxCompressedArchiveBytes {
+		return fmt.Errorf("release manifest archive %s size %d exceeds maximum allowed %d bytes", target.Archive, target.Size, MaxCompressedArchiveBytes)
+	}
+	if target.AppleNotarized && goos != "darwin" {
+		return fmt.Errorf("apple_notarized is only valid for darwin targets, not %s", targetKey)
+	}
+	if target.AppleNotarized && goos == "darwin" && strings.TrimSpace(target.AppleTeamID) == "" {
+		return errors.New("apple_notarized darwin target must specify apple_team_id")
 	}
 	for _, bin := range AllReleaseBinaries {
 		d, exists := target.Binaries[bin]
 		if !exists {
-			return TargetAsset{}, fmt.Errorf("release manifest target %s missing binary digest for %q", targetKey, bin)
+			return fmt.Errorf("release manifest target %s missing binary digest for %q", targetKey, bin)
 		}
 		if err := validateFileDigest("bin/"+bin, d); err != nil {
-			return TargetAsset{}, err
+			return err
 		}
 	}
-	return target, nil
+	return nil
 }
 
 func validateFileDigest(name string, d FileDigest) error {

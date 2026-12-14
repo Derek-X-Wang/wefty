@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -824,4 +825,387 @@ func TestCompareReleaseTags(t *testing.T) {
 			t.Errorf("ParseReleaseTag(%q) should fail", bad)
 		}
 	}
+}
+
+func gzipRawTar(t *testing.T, rawTar []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	if _, err := gz.Write(rawTar); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func buildRawTarBytes(t *testing.T, entries []tarItem) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, e := range entries {
+		tf := e.typeflag
+		if tf == 0 {
+			tf = tar.TypeReg
+		}
+		hdr := &tar.Header{
+			Name:     e.name,
+			Typeflag: tf,
+			Linkname: e.linkname,
+			Mode:     0o755,
+			Size:     int64(len(e.body)),
+		}
+		if tf != tar.TypeReg {
+			hdr.Size = 0
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if tf == tar.TypeReg {
+			if _, err := tw.Write(e.body); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func readAllBoundedTarGz(r *bytes.Reader, limits ArchiveLimits) error {
+	btg, err := OpenBoundedTarGz(r, limits)
+	if err != nil {
+		return err
+	}
+	defer btg.Close()
+	for {
+		_, err := btg.Tar.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(io.Discard, btg.Tar); err != nil {
+			return err
+		}
+	}
+	return btg.VerifyEndOfStream()
+}
+
+func TestBoundedTarGzDecompressedLimitsAndTrailers(t *testing.T) {
+	rawTar := buildRawTarBytes(t, []tarItem{
+		{name: "bin/wefty", body: []byte("hello-wefty")},
+	})
+	gzArchive := gzipRawTar(t, rawTar)
+	exactDecomp := int64(len(rawTar))
+	exactComp := int64(len(gzArchive))
+
+	t.Run("decompressed_exact_cap_at_limit_passes", func(t *testing.T) {
+		if err := readAllBoundedTarGz(bytes.NewReader(gzArchive), ArchiveLimits{
+			MaxCompressedBytes:   exactComp,
+			MaxDecompressedBytes: exactDecomp,
+			MaxEntryBytes:        exactDecomp,
+		}); err != nil {
+			t.Fatalf("expected exact cap-at-limit (comp=%d, decomp=%d) to pass, got %v", exactComp, exactDecomp, err)
+		}
+	})
+
+	t.Run("decompressed_over_limit_by_one_byte_fails", func(t *testing.T) {
+		err := readAllBoundedTarGz(bytes.NewReader(gzArchive), ArchiveLimits{
+			MaxCompressedBytes:   exactComp + 1024,
+			MaxDecompressedBytes: exactDecomp - 1,
+			MaxEntryBytes:        exactDecomp,
+		})
+		if err == nil || !strings.Contains(err.Error(), "decompressed archive stream exceeded limit") {
+			t.Fatalf("expected decompressed stream limit error, got %v", err)
+		}
+	})
+
+	t.Run("compressed_over_limit_by_one_byte_fails", func(t *testing.T) {
+		err := readAllBoundedTarGz(bytes.NewReader(gzArchive), ArchiveLimits{
+			MaxCompressedBytes:   exactComp - 1,
+			MaxDecompressedBytes: exactDecomp + 1024,
+			MaxEntryBytes:        exactDecomp,
+		})
+		if err == nil || !strings.Contains(err.Error(), "compressed archive stream exceeded limit") {
+			t.Fatalf("expected compressed stream limit error, got %v", err)
+		}
+	})
+
+	t.Run("pax_metadata_bomb_blocked_before_tar_parses_entry", func(t *testing.T) {
+		var tarBuf bytes.Buffer
+		tw := tar.NewWriter(&tarBuf)
+		// Oversized PAX extended header metadata (> 8 KiB) before a tiny file.
+		hdr := &tar.Header{
+			Name:       "bin/wefty",
+			Typeflag:   tar.TypeReg,
+			Mode:       0o755,
+			Size:       4,
+			Format:     tar.FormatPAX,
+			PAXRecords: map[string]string{"WEFTY.pad": strings.Repeat("x", 16*1024)},
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte("tiny")); err != nil {
+			t.Fatal(err)
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		paxGz := gzipRawTar(t, tarBuf.Bytes())
+
+		btg, err := OpenBoundedTarGz(bytes.NewReader(paxGz), ArchiveLimits{
+			MaxCompressedBytes:   1 << 20,
+			MaxDecompressedBytes: 4096, // smaller than PAX metadata alone
+			MaxEntryBytes:        4096,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer btg.Close()
+		_, err = btg.Tar.Next()
+		if err == nil || !strings.Contains(err.Error(), "decompressed archive stream exceeded limit") {
+			t.Fatalf("expected PAX metadata to hit decompressed stream cap inside tar.Next, got %v", err)
+		}
+	})
+
+	t.Run("trailing_zero_padding_over_decompressed_cap_fails", func(t *testing.T) {
+		padded := append(append([]byte(nil), rawTar...), make([]byte, 8192)...)
+		paddedGz := gzipRawTar(t, padded)
+		err := readAllBoundedTarGz(bytes.NewReader(paddedGz), ArchiveLimits{
+			MaxCompressedBytes:   1 << 20,
+			MaxDecompressedBytes: exactDecomp + 512,
+			MaxEntryBytes:        exactDecomp + 512,
+		})
+		if err == nil || !strings.Contains(err.Error(), "decompressed archive stream exceeded limit") {
+			t.Fatalf("expected trailing zero padding bomb to exceed decompressed limit, got %v", err)
+		}
+	})
+
+	t.Run("nonzero_trailing_data_after_tar_eof_fails", func(t *testing.T) {
+		smuggled := append(append([]byte(nil), rawTar...), []byte("SMUGGLED")...)
+		smuggledGz := gzipRawTar(t, smuggled)
+		err := readAllBoundedTarGz(bytes.NewReader(smuggledGz), ArchiveLimits{
+			MaxCompressedBytes:   1 << 20,
+			MaxDecompressedBytes: int64(len(smuggled)) + 1024,
+			MaxEntryBytes:        int64(len(smuggled)),
+		})
+		if err == nil || !strings.Contains(err.Error(), "non-zero trailing data") {
+			t.Fatalf("expected non-zero trailing data rejection, got %v", err)
+		}
+	})
+
+	t.Run("concatenated_second_gzip_member_fails", func(t *testing.T) {
+		secondGz := gzipRawTar(t, []byte("second-member"))
+		multi := append(append([]byte(nil), gzArchive...), secondGz...)
+		err := readAllBoundedTarGz(bytes.NewReader(multi), ArchiveLimits{
+			MaxCompressedBytes:   1 << 20,
+			MaxDecompressedBytes: 1 << 20,
+			MaxEntryBytes:        1 << 20,
+		})
+		if err == nil || !strings.Contains(err.Error(), "trailing compressed data or concatenated gzip") {
+			t.Fatalf("expected concatenated gzip member rejection, got %v", err)
+		}
+	})
+
+	t.Run("corrupt_gzip_trailer_checksum_fails", func(t *testing.T) {
+		corrupt := append([]byte(nil), gzArchive...)
+		corrupt[len(corrupt)-5] ^= 0xff // flip byte in gzip CRC32 trailer
+		err := readAllBoundedTarGz(bytes.NewReader(corrupt), ArchiveLimits{
+			MaxCompressedBytes:   1 << 20,
+			MaxDecompressedBytes: 1 << 20,
+			MaxEntryBytes:        1 << 20,
+		})
+		if err == nil {
+			t.Fatal("expected corrupt gzip CRC32 trailer to fail during end-of-stream verification")
+		}
+	})
+
+	t.Run("client_download_and_stage_enforces_decompressed_stream_limit", func(t *testing.T) {
+		priv, key := generateTestKeypair(t, "k1", KeyActive, KeyRoleRelease)
+		execBytes := minimalELF("amd64")
+		raw := buildRawTarBytes(t, []tarItem{
+			{name: "bin/wefty", body: execBytes},
+			{name: "bin/wefty-l1", body: execBytes},
+			{name: "bin/wefty-l3", body: execBytes},
+			{name: "bin/wefty-agent", body: execBytes},
+			{name: SkillArchivePath, body: []byte("# skill\n")},
+		})
+		archGz := gzipRawTar(t, raw)
+		archSum := sha256Hex(archGz)
+		binSum := sha256Hex(execBytes)
+		skillSum := sha256Hex([]byte("# skill\n"))
+
+		var srv *httptest.Server
+		var assets map[string][]byte
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, ok := assets[r.URL.Path]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write(b)
+		}))
+		defer srv.Close()
+
+		m := Manifest{
+			SchemaVersion: 1,
+			Repo:          DefaultRepo,
+			Tag:           "v0.2.0",
+			Version:       "v0.2.0",
+			Commit:        strings.Repeat("a", 40),
+			Channel:       "stable",
+			PublishedAt:   "2026-12-14T00:00:00Z",
+			GoVersion:     "1.27.4",
+			KeyID:         key.ID,
+			Skills:        map[string]FileDigest{SkillArchivePath: {SHA256: skillSum, Size: int64(len("# skill\n"))}},
+			Targets: map[string]TargetAsset{
+				"linux/amd64": {
+					Archive: ArchiveName("v0.2.0", "linux", "amd64"),
+					URL:     FixedTagAssetURL(srv.URL+"/download", "v0.2.0", ArchiveName("v0.2.0", "linux", "amd64")),
+					SHA256:  archSum,
+					Size:    int64(len(archGz)),
+					Binaries: map[string]FileDigest{
+						"wefty":       {SHA256: binSum, Size: int64(len(execBytes))},
+						"wefty-l1":    {SHA256: binSum, Size: int64(len(execBytes))},
+						"wefty-l3":    {SHA256: binSum, Size: int64(len(execBytes))},
+						"wefty-agent": {SHA256: binSum, Size: int64(len(execBytes))},
+					},
+				},
+			},
+		}
+		rawM, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig, err := SignSSHSig(priv, rawM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assets = map[string][]byte{
+			"/download/v0.2.0/" + ManifestFilename:                        rawM,
+			"/download/v0.2.0/" + ManifestSignatureFilename:               sig,
+			"/download/v0.2.0/" + ArchiveName("v0.2.0", "linux", "amd64"): archGz,
+		}
+
+		makeStageDirs := func() (string, string, string) {
+			base := t.TempDir()
+			b, s, w := filepath.Join(base, "bins"), filepath.Join(base, "skills"), filepath.Join(base, "work")
+			for _, d := range []string{b, s, w} {
+				if err := os.MkdirAll(d, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return b, s, w
+		}
+
+		// Exact cap-at-limit succeeds.
+		cAt := &Client{
+			Repo:              DefaultRepo,
+			DownloadBaseURL:   srv.URL + "/download",
+			Keys:              []TrustedKey{key},
+			GOOS:              "linux",
+			GOARCH:            "amd64",
+			AllowLoopbackHTTP: true,
+			ArchiveLimits: ArchiveLimits{
+				MaxCompressedBytes:   int64(len(archGz)),
+				MaxDecompressedBytes: int64(len(raw)),
+				MaxEntryBytes:        int64(len(raw)),
+			},
+		}
+		b1, s1, w1 := makeStageDirs()
+		if _, err := cAt.DownloadAndStage(t.Context(), StageRequest{
+			Tag: "v0.2.0", RequiredBinaries: AllReleaseBinaries, BinariesDir: b1, SkillsDir: s1, WorkDir: w1,
+		}); err != nil {
+			t.Fatalf("expected DownloadAndStage at exact decompressed cap (%d) to succeed, got %v", len(raw), err)
+		}
+
+		// Over-limit by 1 byte fails.
+		cOver := *cAt
+		cOver.ArchiveLimits.MaxDecompressedBytes = int64(len(raw)) - 1
+		b2, s2, w2 := makeStageDirs()
+		if _, err := cOver.DownloadAndStage(t.Context(), StageRequest{
+			Tag: "v0.2.0", RequiredBinaries: AllReleaseBinaries, BinariesDir: b2, SkillsDir: s2, WorkDir: w2,
+		}); err == nil || !strings.Contains(err.Error(), "decompressed archive stream exceeded limit") {
+			t.Fatalf("expected DownloadAndStage over decompressed cap to fail, got %v", err)
+		}
+	})
+}
+
+func TestValidateManifestMetadataRejectsEmptyTargetsAndInvalidIdentity(t *testing.T) {
+	base := Manifest{
+		SchemaVersion: ManifestSchemaVersion,
+		Repo:          DefaultRepo,
+		Tag:           "v0.2.0",
+		Version:       "v0.2.0",
+		Commit:        strings.Repeat("a", 40),
+		Channel:       "stable",
+		KeyID:         "k1",
+		Skills: map[string]FileDigest{
+			SkillArchivePath: {SHA256: strings.Repeat("b", 64), Size: 10},
+		},
+		Targets: map[string]TargetAsset{
+			"linux/amd64": {
+				Archive: ArchiveName("v0.2.0", "linux", "amd64"),
+				URL:     FixedTagAssetURL(DefaultDownloadBaseURL, "v0.2.0", ArchiveName("v0.2.0", "linux", "amd64")),
+				SHA256:  strings.Repeat("c", 64),
+				Size:    100,
+				Binaries: map[string]FileDigest{
+					"wefty":       {SHA256: strings.Repeat("d", 64), Size: 10},
+					"wefty-l1":    {SHA256: strings.Repeat("d", 64), Size: 10},
+					"wefty-l3":    {SHA256: strings.Repeat("d", 64), Size: 10},
+					"wefty-agent": {SHA256: strings.Repeat("d", 64), Size: 10},
+				},
+			},
+		},
+	}
+	opts := ManifestValidationOptions{
+		ExpectedRepo:    DefaultRepo,
+		ExpectedTag:     "v0.2.0",
+		DownloadBaseURL: DefaultDownloadBaseURL,
+	}
+	if err := ValidateAllManifestTargets(base, opts); err != nil {
+		t.Fatalf("expected valid base manifest to pass: %v", err)
+	}
+
+	t.Run("empty_targets_rejected", func(t *testing.T) {
+		m := base
+		m.Targets = map[string]TargetAsset{}
+		if err := ValidateManifestMetadata(m, opts); err == nil || !strings.Contains(err.Error(), "at least one target") {
+			t.Fatalf("expected empty targets error from ValidateManifestMetadata, got %v", err)
+		}
+		if err := ValidateAllManifestTargets(m, opts); err == nil || !strings.Contains(err.Error(), "at least one target") {
+			t.Fatalf("expected empty targets error from ValidateAllManifestTargets, got %v", err)
+		}
+	})
+
+	t.Run("bad_schema_with_empty_targets_rejected", func(t *testing.T) {
+		m := base
+		m.SchemaVersion = 2
+		m.Targets = nil
+		if err := ValidateAllManifestTargets(m, opts); err == nil || !strings.Contains(err.Error(), "schema_version") {
+			t.Fatalf("expected schema_version error, got %v", err)
+		}
+	})
+
+	t.Run("test_only_without_allow_flag_rejected_even_with_empty_targets", func(t *testing.T) {
+		m := base
+		m.TestOnly = true
+		m.Targets = nil
+		if err := ValidateAllManifestTargets(m, opts); err == nil || !strings.Contains(err.Error(), "test_only") {
+			t.Fatalf("expected test_only rejection, got %v", err)
+		}
+	})
+
+	t.Run("unsupported_target_key_rejected", func(t *testing.T) {
+		m := base
+		m.Targets = map[string]TargetAsset{"freebsd/amd64": base.Targets["linux/amd64"]}
+		if err := ValidateAllManifestTargets(m, opts); err == nil || !strings.Contains(err.Error(), "unsupported target") {
+			t.Fatalf("expected unsupported target rejection, got %v", err)
+		}
+	})
 }

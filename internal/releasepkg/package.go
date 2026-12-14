@@ -240,6 +240,8 @@ type AssembleOptions struct {
 	OutputDir         string
 	AppleNotarized    map[string]bool
 	AppleTeamID       string
+	// ArchiveLimits overrides default compressed/decompressed archive caps (zero uses production defaults).
+	ArchiveLimits releaseverify.ArchiveLimits
 }
 
 // AssembleResult reports the paths and manifest produced by AssembleRelease.
@@ -318,17 +320,17 @@ func AssembleRelease(opts AssembleOptions) (AssembleResult, error) {
 		goos, goarch, _ := strings.Cut(platform, "/")
 		archiveName := releaseverify.ArchiveName(opts.Tag, goos, goarch)
 		archivePath := filepath.Join(opts.ArchivesDir, archiveName)
-		archiveBytes, err := os.ReadFile(archivePath)
+		outArchivePath := ""
+		if filepath.Clean(opts.ArchivesDir) != filepath.Clean(opts.OutputDir) {
+			outArchivePath = filepath.Join(opts.OutputDir, archiveName)
+		}
+		ad, inspectedBins, inspectedSkill, err := inspectAndCopyArchive(archivePath, outArchivePath, goos, goarch, opts.ArchiveLimits)
 		if errors.Is(err, os.ErrNotExist) {
 			if opts.RequireFullMatrix {
 				return AssembleResult{}, fmt.Errorf("missing required platform archive %s", archiveName)
 			}
 			continue
 		}
-		if err != nil {
-			return AssembleResult{}, err
-		}
-		inspectedBins, inspectedSkill, err := inspectArchiveDigests(archiveBytes, goos, goarch)
 		if err != nil {
 			return AssembleResult{}, fmt.Errorf("inspect %s: %w", archiveName, err)
 		}
@@ -339,15 +341,6 @@ func AssembleRelease(opts AssembleOptions) (AssembleResult, error) {
 			return AssembleResult{}, fmt.Errorf("skill digest in %s differs from other targets", archiveName)
 		}
 
-		// Copy archive into OutputDir if ArchivesDir != OutputDir.
-		outArchivePath := filepath.Join(opts.OutputDir, archiveName)
-		if filepath.Clean(opts.ArchivesDir) != filepath.Clean(opts.OutputDir) {
-			if err := os.WriteFile(outArchivePath, archiveBytes, 0o644); err != nil {
-				return AssembleResult{}, err
-			}
-		}
-
-		ad := digestOf(archiveBytes)
 		sumEntries[archiveName] = ad.SHA256
 
 		notarized := opts.AppleNotarized != nil && opts.AppleNotarized[platform]
@@ -406,18 +399,13 @@ func AssembleRelease(opts AssembleOptions) (AssembleResult, error) {
 	if _, err := releaseverify.VerifySSHSig(rawManifest, sigBytes, opts.TrustedKeys, opts.KeyID, publishedAt); err != nil {
 		return AssembleResult{}, fmt.Errorf("self-verification of signed manifest failed: %w", err)
 	}
-	for platform := range targets {
-		goos, goarch, _ := strings.Cut(platform, "/")
-		if _, err := releaseverify.ValidateManifest(manifest, releaseverify.ManifestValidationOptions{
-			ExpectedRepo:    opts.Repo,
-			ExpectedTag:     opts.Tag,
-			DownloadBaseURL: opts.DownloadBaseURL,
-			AllowTestOnly:   opts.TestOnly,
-			GOOS:            goos,
-			GOARCH:          goarch,
-		}); err != nil {
-			return AssembleResult{}, fmt.Errorf("manifest self-validation failed for %s: %w", platform, err)
-		}
+	if err := releaseverify.ValidateAllManifestTargets(manifest, releaseverify.ManifestValidationOptions{
+		ExpectedRepo:    opts.Repo,
+		ExpectedTag:     opts.Tag,
+		DownloadBaseURL: opts.DownloadBaseURL,
+		AllowTestOnly:   opts.TestOnly,
+	}); err != nil {
+		return AssembleResult{}, fmt.Errorf("manifest self-validation failed: %w", err)
 	}
 
 	manifestPath := filepath.Join(opts.OutputDir, releaseverify.ManifestFilename)
@@ -485,24 +473,96 @@ func ReadGoModVersion(repoRoot string) (string, error) {
 	return "", errors.New("go.mod does not declare a go version")
 }
 
-const (
-	maxAssembleFileBytes  = 256 << 20 // 256 MiB per entry
-	maxAssembleTotalBytes = 512 << 20 // 512 MiB total decompressed
-)
-
-func inspectArchiveDigests(archiveBytes []byte, goos, goarch string) (map[string]releaseverify.FileDigest, releaseverify.FileDigest, error) {
-	gz, err := gzip.NewReader(bytes.NewReader(archiveBytes))
-	if err != nil {
-		return nil, releaseverify.FileDigest{}, err
+func inspectAndCopyArchive(archivePath, outArchivePath, goos, goarch string, limits releaseverify.ArchiveLimits) (releaseverify.FileDigest, map[string]releaseverify.FileDigest, releaseverify.FileDigest, error) {
+	if limits.MaxCompressedBytes <= 0 {
+		limits.MaxCompressedBytes = releaseverify.MaxCompressedArchiveBytes
 	}
-	defer gz.Close()
+	if limits.MaxDecompressedBytes <= 0 {
+		limits.MaxDecompressedBytes = releaseverify.MaxTotalDecompressedBytes
+	}
+	if limits.MaxEntryBytes <= 0 {
+		limits.MaxEntryBytes = releaseverify.MaxExtractedFileBytes
+	}
 
-	tr := tar.NewReader(gz)
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return releaseverify.FileDigest{}, nil, releaseverify.FileDigest{}, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return releaseverify.FileDigest{}, nil, releaseverify.FileDigest{}, err
+	}
+	if !fi.Mode().IsRegular() {
+		return releaseverify.FileDigest{}, nil, releaseverify.FileDigest{}, fmt.Errorf("archive %s is not a regular file", archivePath)
+	}
+	if fi.Size() > limits.MaxCompressedBytes {
+		return releaseverify.FileDigest{}, nil, releaseverify.FileDigest{}, fmt.Errorf("compressed archive size %d exceeds limit (%d bytes)", fi.Size(), limits.MaxCompressedBytes)
+	}
+
+	hasher := sha256.New()
+	var dstWriter io.Writer = hasher
+	var tmpCopy *os.File
+	tmpCopyPath := ""
+	if outArchivePath != "" {
+		tmpCopy, err = os.CreateTemp(filepath.Dir(outArchivePath), ".assemble-*.tar.gz")
+		if err != nil {
+			return releaseverify.FileDigest{}, nil, releaseverify.FileDigest{}, err
+		}
+		tmpCopyPath = tmpCopy.Name()
+		defer func() {
+			if tmpCopy != nil {
+				_ = tmpCopy.Close()
+			}
+			if tmpCopyPath != "" {
+				_ = os.Remove(tmpCopyPath)
+			}
+		}()
+		dstWriter = io.MultiWriter(hasher, tmpCopy)
+	}
+
+	stream := io.TeeReader(f, dstWriter)
+	btg, err := releaseverify.OpenBoundedTarGz(stream, limits)
+	if err != nil {
+		return releaseverify.FileDigest{}, nil, releaseverify.FileDigest{}, err
+	}
+	defer btg.Close()
+
+	bins, skill, err := inspectArchiveTar(btg, goos, goarch)
+	if err != nil {
+		return releaseverify.FileDigest{}, nil, releaseverify.FileDigest{}, err
+	}
+
+	if tmpCopy != nil {
+		if err := tmpCopy.Chmod(0o644); err != nil {
+			return releaseverify.FileDigest{}, nil, releaseverify.FileDigest{}, err
+		}
+		if err := tmpCopy.Close(); err != nil {
+			return releaseverify.FileDigest{}, nil, releaseverify.FileDigest{}, err
+		}
+		tmpCopy = nil
+		if err := os.Rename(tmpCopyPath, outArchivePath); err != nil {
+			return releaseverify.FileDigest{}, nil, releaseverify.FileDigest{}, err
+		}
+		tmpCopyPath = ""
+	}
+
+	archiveDigest := releaseverify.FileDigest{
+		SHA256: hex.EncodeToString(hasher.Sum(nil)),
+		Size:   btg.CompressedBytesRead(),
+	}
+	return archiveDigest, bins, skill, nil
+}
+
+func inspectArchiveTar(btg *releaseverify.BoundedTarGz, goos, goarch string) (map[string]releaseverify.FileDigest, releaseverify.FileDigest, error) {
+	tr := btg.Tar
+	limits := btg.Limits
 	bins := map[string]releaseverify.FileDigest{}
 	seen := map[string]bool{}
 	var skill releaseverify.FileDigest
 	hasSkill := false
 	var totalBytes int64
+	entryCount := 0
 
 	for {
 		hdr, err := tr.Next()
@@ -511,6 +571,10 @@ func inspectArchiveDigests(archiveBytes []byte, goos, goarch string) (map[string
 		}
 		if err != nil {
 			return nil, releaseverify.FileDigest{}, err
+		}
+		entryCount++
+		if entryCount > 64 {
+			return nil, releaseverify.FileDigest{}, errors.New("unsafe archive exceeds maximum entry count")
 		}
 		if hdr.Typeflag == tar.TypeXGlobalHeader || hdr.Typeflag == tar.TypeXHeader {
 			continue
@@ -538,19 +602,19 @@ func inspectArchiveDigests(archiveBytes []byte, goos, goarch string) (map[string
 			return nil, releaseverify.FileDigest{}, fmt.Errorf("unexpected non-regular tar entry %q (type %q)", cleanName, string(hdr.Typeflag))
 		}
 
-		if hdr.Size < 0 || hdr.Size > maxAssembleFileBytes {
+		if hdr.Size < 0 || hdr.Size > limits.MaxEntryBytes {
 			return nil, releaseverify.FileDigest{}, fmt.Errorf("tar entry %q size %d exceeds limit", cleanName, hdr.Size)
 		}
 		totalBytes += hdr.Size
-		if totalBytes > maxAssembleTotalBytes {
-			return nil, releaseverify.FileDigest{}, fmt.Errorf("archive decompressed size exceeds limit (%d bytes)", maxAssembleTotalBytes)
+		if totalBytes > limits.MaxDecompressedBytes {
+			return nil, releaseverify.FileDigest{}, fmt.Errorf("archive decompressed size exceeds limit (%d bytes)", limits.MaxDecompressedBytes)
 		}
 
-		data, err := io.ReadAll(io.LimitReader(tr, maxAssembleFileBytes+1))
+		data, err := io.ReadAll(io.LimitReader(tr, limits.MaxEntryBytes+1))
 		if err != nil {
 			return nil, releaseverify.FileDigest{}, err
 		}
-		if int64(len(data)) > maxAssembleFileBytes {
+		if int64(len(data)) > limits.MaxEntryBytes {
 			return nil, releaseverify.FileDigest{}, fmt.Errorf("tar entry %q exceeded read cap", cleanName)
 		}
 		switch {
@@ -570,6 +634,9 @@ func inspectArchiveDigests(archiveBytes []byte, goos, goarch string) (map[string
 		default:
 			return nil, releaseverify.FileDigest{}, fmt.Errorf("unexpected tar entry %q", cleanName)
 		}
+	}
+	if err := btg.VerifyEndOfStream(); err != nil {
+		return nil, releaseverify.FileDigest{}, err
 	}
 	if !hasSkill {
 		return nil, releaseverify.FileDigest{}, fmt.Errorf("archive missing %s", releaseverify.SkillArchivePath)

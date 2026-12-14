@@ -96,18 +96,29 @@ Both `internal/releasepkg` (before signing) and `internal/releaseverify`
 (before extraction) share the same path-allowlist and Mach-O/ELF executable
 header checks:
 
+- Both `internal/releasepkg` (via bounded streaming file reads before signing)
+  and `internal/releaseverify` (before extraction) enforce shared compressed
+  (`512 MiB`) and total decompressed stream (`512 MiB`) byte caps underneath
+  `tar.NewReader` so limits apply before tar can parse metadata/PAX headers,
+  plus single-member gzip enforcement, gzip CRC32/ISIZE trailer verification,
+  and rejection of non-zero trailing data after tar EOF or trailing compressed
+  bytes.
 - The assembler rejects unexpected/mislabeled archive filenames in `ArchivesDir`,
-  duplicate tar entries, non-regular entries (symlinks, hardlinks, devices,
-  FIFOs), path traversals, mislabeled cross-platform binaries, missing required
-  files, and `apple_notarized: true` without `apple_team_id` **before** signing
-  or writing outputs.
+  non-regular or oversized compressed files, duplicate tar entries, non-regular
+  entries (symlinks, hardlinks, devices, FIFOs), path traversals, mislabeled
+  cross-platform binaries, missing required files, and `apple_notarized: true`
+  without `apple_team_id` **before** signing or writing outputs.
+- Manifest schema, identity, `test_only`, anti-downgrade, skill, and non-empty
+  supported-target checks (`ValidateManifestMetadata` /
+  `ValidateAllManifestTargets`) run independently of target selection and reject
+  empty target maps.
 - `internal/releaseverify` enforces hard download byte caps (independent of
   `Content-Length`), per-hop HTTPS redirect host validation, exact archive size
-  and SHA-256 verification before decompression, hard decompression caps
-  (512 MiB total, 256 MiB per file), and confined extraction via `os.OpenRoot`
-  that rejects symlinks, hardlinks, device nodes, FIFOs, `..` traversals,
-  absolute paths, backslashes, duplicate entries, and any path outside the
-  fixed allowlist.
+  and SHA-256 verification before decompression, hard total decompressed stream
+  caps (`512 MiB` total, `256 MiB` per file), and confined extraction via
+  `os.OpenRoot` that rejects symlinks, hardlinks, device nodes, FIFOs, `..`
+  traversals, absolute paths, backslashes, duplicate entries, and any path
+  outside the fixed allowlist.
 - Production clients reject `test_only: true` manifests unconditionally.
 
 ## Keyset lifecycle and decoupled rollout flags

@@ -4,7 +4,6 @@ import (
 	"archive/tar"
 	"bufio"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -32,8 +31,6 @@ const (
 	maxLatestResponseBytes = 1 << 20   // 1 MiB
 	maxManifestBytes       = 256 << 10 // 256 KiB
 	maxSignatureBytes      = 16 << 10  // 16 KiB
-	maxExtractedFileBytes  = 256 << 20 // 256 MiB per entry
-	maxTotalExtractedBytes = 512 << 20 // 512 MiB total decompressed
 	maxRedirects           = 5
 	defaultHTTPTimeout     = 30 * time.Second
 )
@@ -99,6 +96,7 @@ type Client struct {
 	AllowTestOnly       bool
 	AllowLoopbackHTTP   bool
 	SkipExecHeaderCheck bool
+	ArchiveLimits       ArchiveLimits
 	CodesignRunner      func(ctx context.Context, name string, args ...string) ([]byte, error)
 }
 
@@ -440,7 +438,15 @@ func (c *Client) DownloadAndStage(ctx context.Context, req StageRequest) (Staged
 	}, nil
 }
 
+func (c *Client) effectiveArchiveLimits() ArchiveLimits {
+	return c.ArchiveLimits.withDefaults()
+}
+
 func (c *Client) downloadAndVerifyArchive(ctx context.Context, target TargetAsset, destPath string) error {
+	limits := c.effectiveArchiveLimits()
+	if target.Size <= 0 || target.Size > limits.MaxCompressedBytes {
+		return fmt.Errorf("archive %s declared size %d exceeds compressed limit (%d bytes)", target.Archive, target.Size, limits.MaxCompressedBytes)
+	}
 	if err := c.ValidateURL(target.URL, false); err != nil {
 		return err
 	}
@@ -486,17 +492,28 @@ func (c *Client) downloadAndVerifyArchive(ctx context.Context, target TargetAsse
 }
 
 func (c *Client) extractAndVerifyArchive(ctx context.Context, archivePath string, verified VerifiedManifest, req StageRequest) (map[string]string, string, error) {
+	limits := c.effectiveArchiveLimits()
 	f, err := os.Open(archivePath)
 	if err != nil {
 		return nil, "", err
 	}
 	defer f.Close()
-
-	gz, err := gzip.NewReader(f)
+	fi, err := f.Stat()
 	if err != nil {
-		return nil, "", fmt.Errorf("open gzip archive: %w", err)
+		return nil, "", err
 	}
-	defer gz.Close()
+	if !fi.Mode().IsRegular() {
+		return nil, "", fmt.Errorf("staged archive %s is not a regular file", archivePath)
+	}
+	if fi.Size() > limits.MaxCompressedBytes {
+		return nil, "", fmt.Errorf("staged archive size %d exceeds compressed limit (%d bytes)", fi.Size(), limits.MaxCompressedBytes)
+	}
+
+	btg, err := OpenBoundedTarGz(f, limits)
+	if err != nil {
+		return nil, "", err
+	}
+	defer btg.Close()
 
 	binRoot, err := os.OpenRoot(req.BinariesDir)
 	if err != nil {
@@ -510,8 +527,9 @@ func (c *Client) extractAndVerifyArchive(ctx context.Context, archivePath string
 	}
 	defer skillRoot.Close()
 
-	tr := tar.NewReader(gz)
+	tr := btg.Tar
 	seen := map[string]bool{}
+	entryCount := 0
 	var totalBytes int64
 	extractedBinaries := map[string]string{}
 	var skillDigest string
@@ -523,6 +541,10 @@ func (c *Client) extractAndVerifyArchive(ctx context.Context, archivePath string
 		}
 		if err != nil {
 			return nil, "", fmt.Errorf("read tar entry: %w", err)
+		}
+		entryCount++
+		if entryCount > maxArchiveEntries {
+			return nil, "", fmt.Errorf("unsafe archive exceeds maximum entry count (%d)", maxArchiveEntries)
 		}
 		if hdr.Typeflag == tar.TypeXGlobalHeader || hdr.Typeflag == tar.TypeXHeader {
 			continue
@@ -550,12 +572,12 @@ func (c *Client) extractAndVerifyArchive(ctx context.Context, archivePath string
 			return nil, "", fmt.Errorf("unsafe archive contains unsupported entry type %q for %q", string(hdr.Typeflag), cleanName)
 		}
 
-		if hdr.Size < 0 || hdr.Size > maxExtractedFileBytes {
+		if hdr.Size < 0 || hdr.Size > limits.MaxEntryBytes {
 			return nil, "", fmt.Errorf("archive entry %q size %d exceeds limit", cleanName, hdr.Size)
 		}
 		totalBytes += hdr.Size
-		if totalBytes > maxTotalExtractedBytes {
-			return nil, "", fmt.Errorf("archive decompressed size exceeds limit (%d bytes)", maxTotalExtractedBytes)
+		if totalBytes > limits.MaxDecompressedBytes {
+			return nil, "", fmt.Errorf("archive decompressed size exceeds limit (%d bytes)", limits.MaxDecompressedBytes)
 		}
 
 		if strings.HasPrefix(cleanName, "bin/") {
@@ -592,13 +614,17 @@ func (c *Client) extractAndVerifyArchive(ctx context.Context, archivePath string
 		}
 
 		// LICENSE / README.md: allowed in archive; verify bounded read without staging.
-		n, err := io.Copy(io.Discard, io.LimitReader(tr, maxExtractedFileBytes+1))
+		n, err := io.Copy(io.Discard, io.LimitReader(tr, limits.MaxEntryBytes+1))
 		if err != nil {
 			return nil, "", err
 		}
-		if n > maxExtractedFileBytes {
+		if n > limits.MaxEntryBytes {
 			return nil, "", fmt.Errorf("archive entry %q exceeded read cap", cleanName)
 		}
+	}
+
+	if err := btg.VerifyEndOfStream(); err != nil {
+		return nil, "", err
 	}
 
 	if skillDigest == "" {
