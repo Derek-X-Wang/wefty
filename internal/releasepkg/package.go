@@ -484,21 +484,11 @@ func inspectAndCopyArchive(archivePath, outArchivePath, goos, goarch string, lim
 		limits.MaxEntryBytes = releaseverify.MaxExtractedFileBytes
 	}
 
-	f, err := os.Open(archivePath)
+	f, _, _, err := releaseverify.OpenBoundedRegularFile(archivePath, limits.MaxCompressedBytes, "compressed archive")
 	if err != nil {
 		return releaseverify.FileDigest{}, nil, releaseverify.FileDigest{}, err
 	}
 	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return releaseverify.FileDigest{}, nil, releaseverify.FileDigest{}, err
-	}
-	if !fi.Mode().IsRegular() {
-		return releaseverify.FileDigest{}, nil, releaseverify.FileDigest{}, fmt.Errorf("archive %s is not a regular file", archivePath)
-	}
-	if fi.Size() > limits.MaxCompressedBytes {
-		return releaseverify.FileDigest{}, nil, releaseverify.FileDigest{}, fmt.Errorf("compressed archive size %d exceeds limit (%d bytes)", fi.Size(), limits.MaxCompressedBytes)
-	}
 
 	hasher := sha256.New()
 	var dstWriter io.Writer = hasher

@@ -28,9 +28,9 @@ import (
 )
 
 const (
-	maxLatestResponseBytes = 1 << 20   // 1 MiB
-	maxManifestBytes       = 256 << 10 // 256 KiB
-	maxSignatureBytes      = 16 << 10  // 16 KiB
+	maxLatestResponseBytes = 1 << 20 // 1 MiB
+	maxManifestBytes       = MaxManifestBytes
+	maxSignatureBytes      = MaxSignatureBytes
 	maxRedirects           = 5
 	defaultHTTPTimeout     = 30 * time.Second
 )
@@ -493,21 +493,11 @@ func (c *Client) downloadAndVerifyArchive(ctx context.Context, target TargetAsse
 
 func (c *Client) extractAndVerifyArchive(ctx context.Context, archivePath string, verified VerifiedManifest, req StageRequest) (map[string]string, string, error) {
 	limits := c.effectiveArchiveLimits()
-	f, err := os.Open(archivePath)
+	f, _, _, err := OpenBoundedRegularFile(archivePath, limits.MaxCompressedBytes, "staged archive")
 	if err != nil {
 		return nil, "", err
 	}
 	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, "", err
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, "", fmt.Errorf("staged archive %s is not a regular file", archivePath)
-	}
-	if fi.Size() > limits.MaxCompressedBytes {
-		return nil, "", fmt.Errorf("staged archive size %d exceeds compressed limit (%d bytes)", fi.Size(), limits.MaxCompressedBytes)
-	}
 
 	btg, err := OpenBoundedTarGz(f, limits)
 	if err != nil {

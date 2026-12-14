@@ -7,9 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 )
 
 const (
+	// MaxManifestBytes caps a release manifest JSON file (256 KiB).
+	MaxManifestBytes int64 = 256 << 10
+	// MaxSignatureBytes caps a detached SSHSIG signature or public key file (16 KiB).
+	MaxSignatureBytes int64 = 16 << 10
 	// MaxCompressedArchiveBytes caps compressed .tar.gz archive size (512 MiB).
 	MaxCompressedArchiveBytes int64 = 512 << 20
 	// MaxExtractedFileBytes caps a single extracted archive entry (256 MiB).
@@ -195,4 +200,69 @@ func (b *BoundedTarGz) Close() error {
 		return b.gz.Close()
 	}
 	return nil
+}
+
+// OpenBoundedRegularFile opens path, verifies it is a regular file whose size
+// does not exceed maxBytes before any allocation, and returns both the open file
+// and a strict streaming reader that also enforces maxBytes during read/stream.
+// Callers must close the returned *os.File.
+func OpenBoundedRegularFile(path string, maxBytes int64, kind string) (*os.File, io.Reader, int64, error) {
+	if maxBytes <= 0 {
+		return nil, nil, 0, fmt.Errorf("invalid %s size limit (%d bytes)", kind, maxBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, 0, err
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, 0, fmt.Errorf("%s %s is not a regular file", kind, path)
+	}
+	if fi.Size() > maxBytes {
+		_ = f.Close()
+		return nil, nil, 0, fmt.Errorf("%s size %d exceeds limit (%d bytes)", kind, fi.Size(), maxBytes)
+	}
+	return f, newStrictLimitReader(f, maxBytes, kind), fi.Size(), nil
+}
+
+// ReadBoundedRegularFile reads a small regular file with maxBytes enforced both
+// before allocation and while streaming.
+func ReadBoundedRegularFile(path string, maxBytes int64, kind string) ([]byte, error) {
+	f, limited, _, err := OpenBoundedRegularFile(path, maxBytes, kind)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(limited)
+}
+
+// CopyBoundedRegularFile copies a regular file from srcPath to dstPath without
+// loading the whole file into memory, enforcing maxBytes before allocation and
+// throughout the stream copy.
+func CopyBoundedRegularFile(srcPath, dstPath string, maxBytes int64, mode os.FileMode, kind string) (int64, error) {
+	f, limited, _, err := OpenBoundedRegularFile(srcPath, maxBytes, kind)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return 0, err
+	}
+	n, copyErr := io.Copy(out, limited)
+	closeErr := out.Close()
+	if copyErr != nil {
+		_ = os.Remove(dstPath)
+		return 0, copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(dstPath)
+		return 0, closeErr
+	}
+	return n, nil
 }

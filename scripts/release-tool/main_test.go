@@ -261,3 +261,220 @@ func TestRunVerifyNegativeControlsReporting(t *testing.T) {
 		t.Fatalf("expected matrix_e2e=false, negative_controls=true; got %q", out2)
 	}
 }
+
+func TestCommandEntryPointsEnforceBoundedLocalArchiveInputs(t *testing.T) {
+	origLimits := toolArchiveLimits
+	t.Cleanup(func() { toolArchiveLimits = origLimits })
+
+	// Create a minimal repo root with go.mod for runVerifyNative.
+	repoDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repoDir, "go.mod"), []byte("module example.com/test\n\ngo 1.27.4\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	elfBytes := fakeLinuxAMD64ELF()
+	var tarBuf bytes.Buffer
+	tw := tar.NewWriter(&tarBuf)
+	for _, e := range []struct {
+		name string
+		body []byte
+	}{
+		{"bin/wefty", elfBytes},
+		{"bin/wefty-l1", elfBytes},
+		{"bin/wefty-l3", elfBytes},
+		{"bin/wefty-agent", elfBytes},
+		{releaseverify.SkillArchivePath, []byte("# skill\n")},
+	} {
+		if err := tw.WriteHeader(&tar.Header{Name: e.name, Typeflag: tar.TypeReg, Mode: 0o755, Size: int64(len(e.body))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(e.body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var gzBuf bytes.Buffer
+	gz := gzip.NewWriter(&gzBuf)
+	if _, err := gz.Write(tarBuf.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	archiveBytes := gzBuf.Bytes()
+	exactComp := int64(len(archiveBytes))
+	exactDecomp := int64(tarBuf.Len())
+	commit := strings.Repeat("a", 40)
+
+	t.Run("verify_native_cap_at_limit_and_over_limit_and_non_regular", func(t *testing.T) {
+		tag := "v0.0.0-test.1"
+		archiveName := releaseverify.ArchiveName(tag, "linux", "amd64")
+		archivesDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(archivesDir, archiveName), archiveBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Exact compressed and decompressed cap passes.
+		toolArchiveLimits = releaseverify.ArchiveLimits{
+			MaxCompressedBytes:   exactComp,
+			MaxDecompressedBytes: exactDecomp,
+			MaxEntryBytes:        exactDecomp,
+		}
+		if err := runVerifyNative(t.Context(), []string{
+			"--repo-root", repoDir,
+			"--archives-dir", archivesDir,
+			"--tag", tag,
+			"--commit", commit,
+			"--goos", "linux",
+			"--goarch", "amd64",
+			"--exec-version=false",
+		}); err != nil {
+			t.Fatalf("expected verify-native at exact cap (comp=%d, decomp=%d) to pass, got %v", exactComp, exactDecomp, err)
+		}
+
+		// Compressed 1 byte over limit fails before assembly/allocation.
+		toolArchiveLimits = releaseverify.ArchiveLimits{
+			MaxCompressedBytes:   exactComp - 1,
+			MaxDecompressedBytes: exactDecomp + 1024,
+			MaxEntryBytes:        exactDecomp,
+		}
+		if err := runVerifyNative(t.Context(), []string{
+			"--repo-root", repoDir,
+			"--archives-dir", archivesDir,
+			"--tag", tag,
+			"--commit", commit,
+			"--goos", "linux",
+			"--goarch", "amd64",
+			"--exec-version=false",
+		}); err == nil || !strings.Contains(err.Error(), "compressed archive size") {
+			t.Fatalf("expected verify-native over compressed cap to fail, got %v", err)
+		}
+
+		// Non-regular local archive path (directory) fails closed.
+		toolArchiveLimits = releaseverify.DefaultArchiveLimits()
+		badDir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(badDir, archiveName), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := runVerifyNative(t.Context(), []string{
+			"--repo-root", repoDir,
+			"--archives-dir", badDir,
+			"--tag", tag,
+			"--commit", commit,
+			"--goos", "linux",
+			"--goarch", "amd64",
+			"--exec-version=false",
+		}); err == nil || !strings.Contains(err.Error(), "is not a regular file") {
+			t.Fatalf("expected verify-native non-regular archive rejection, got %v", err)
+		}
+	})
+
+	t.Run("verify_loopback_enforces_signed_target_size_and_compressed_cap_and_regular_file", func(t *testing.T) {
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sshPub, err := ssh.NewPublicKey(pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pubLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+		key := releaseverify.TrustedKey{
+			ID:        "k-bound",
+			PublicKey: pubLine,
+			Status:    releaseverify.KeyActive,
+			Role:      releaseverify.KeyRoleRelease,
+		}
+		tag := "v0.2.0"
+		archiveName := releaseverify.ArchiveName(tag, "linux", "amd64")
+		archivesDir := t.TempDir()
+		outDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(archivesDir, archiveName), archiveBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := releasepkg.AssembleRelease(releasepkg.AssembleOptions{
+			Tag:         tag,
+			Commit:      commit,
+			GoVersion:   "1.27.4",
+			PublishedAt: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC),
+			KeyID:       key.ID,
+			PrivateKey:  priv,
+			TrustedKeys: []releaseverify.TrustedKey{key},
+			ArchivesDir: archivesDir,
+			OutputDir:   outDir,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		pubPath := filepath.Join(outDir, "key.pub")
+		if err := os.WriteFile(pubPath, []byte(pubLine+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Exact cap passes.
+		toolArchiveLimits = releaseverify.ArchiveLimits{
+			MaxCompressedBytes:   exactComp,
+			MaxDecompressedBytes: exactDecomp,
+			MaxEntryBytes:        exactDecomp,
+		}
+		if err := runVerify(t.Context(), []string{
+			"--dir", outDir,
+			"--tag", tag,
+			"--public-key-file", pubPath,
+			"--key-id", key.ID,
+			"--verify-negative-controls",
+		}); err != nil {
+			t.Fatalf("expected verify at exact cap to pass, got %v", err)
+		}
+
+		// Compressed cap 1 byte below archive size fails before serving.
+		toolArchiveLimits = releaseverify.ArchiveLimits{
+			MaxCompressedBytes:   exactComp - 1,
+			MaxDecompressedBytes: exactDecomp + 1024,
+			MaxEntryBytes:        exactDecomp,
+		}
+		if err := runVerify(t.Context(), []string{
+			"--dir", outDir,
+			"--tag", tag,
+			"--public-key-file", pubPath,
+			"--key-id", key.ID,
+			"--verify-negative-controls",
+		}); err == nil || !strings.Contains(err.Error(), "compressed archive size") {
+			t.Fatalf("expected verify over compressed cap to fail, got %v", err)
+		}
+
+		// Local archive larger than signed target.Size by 1 byte fails even when MaxCompressedBytes is larger.
+		toolArchiveLimits = releaseverify.DefaultArchiveLimits()
+		oversized := append(append([]byte(nil), archiveBytes...), 0x00)
+		if err := os.WriteFile(filepath.Join(outDir, archiveName), oversized, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := runVerify(t.Context(), []string{
+			"--dir", outDir,
+			"--tag", tag,
+			"--public-key-file", pubPath,
+			"--key-id", key.ID,
+			"--verify-negative-controls",
+		}); err == nil || !strings.Contains(err.Error(), "compressed archive size") {
+			t.Fatalf("expected verify to reject local archive exceeding signed target.Size, got %v", err)
+		}
+
+		// Non-regular local archive path fails closed.
+		if err := os.Remove(filepath.Join(outDir, archiveName)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(outDir, archiveName), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := runVerify(t.Context(), []string{
+			"--dir", outDir,
+			"--tag", tag,
+			"--public-key-file", pubPath,
+			"--key-id", key.ID,
+			"--verify-negative-controls",
+		}); err == nil || !strings.Contains(err.Error(), "is not a regular file") {
+			t.Fatalf("expected verify to reject non-regular local archive, got %v", err)
+		}
+	})
+}

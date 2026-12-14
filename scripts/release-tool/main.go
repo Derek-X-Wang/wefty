@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,6 +24,41 @@ import (
 	"github.com/Derek-X-Wang/wefty/internal/releaseverify"
 	"golang.org/x/crypto/ssh"
 )
+
+// toolArchiveLimits holds the active compressed/decompressed archive byte caps
+// for release-tool subcommands (defaults to production limits; overridden only
+// by small synthetic boundary tests).
+var toolArchiveLimits = releaseverify.DefaultArchiveLimits()
+
+func effectiveToolArchiveLimits() releaseverify.ArchiveLimits {
+	limits := toolArchiveLimits
+	d := releaseverify.DefaultArchiveLimits()
+	if limits.MaxCompressedBytes <= 0 {
+		limits.MaxCompressedBytes = d.MaxCompressedBytes
+	}
+	if limits.MaxDecompressedBytes <= 0 {
+		limits.MaxDecompressedBytes = d.MaxDecompressedBytes
+	}
+	if limits.MaxEntryBytes <= 0 {
+		limits.MaxEntryBytes = d.MaxEntryBytes
+	}
+	return limits
+}
+
+type corruptFirstByteWriter struct {
+	w         io.Writer
+	corrupted bool
+}
+
+func (c *corruptFirstByteWriter) Write(p []byte) (int, error) {
+	if !c.corrupted && len(p) > 0 {
+		buf := append([]byte(nil), p...)
+		buf[0] ^= 0xff
+		c.corrupted = true
+		return c.w.Write(buf)
+	}
+	return c.w.Write(p)
+}
 
 func main() {
 	if err := run(context.Background(), os.Args[1:]); err != nil {
@@ -141,7 +177,7 @@ func runAssemble(args []string) error {
 		priv = generated
 		pubStr = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
 	case *privKeyPath != "":
-		rawKey, err := os.ReadFile(*privKeyPath)
+		rawKey, err := releaseverify.ReadBoundedRegularFile(*privKeyPath, releaseverify.MaxSignatureBytes, "private key")
 		if err != nil {
 			return err
 		}
@@ -223,15 +259,15 @@ func runVerify(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	rawManifest, err := os.ReadFile(filepath.Join(*dir, releaseverify.ManifestFilename))
+	rawManifest, err := releaseverify.ReadBoundedRegularFile(filepath.Join(*dir, releaseverify.ManifestFilename), releaseverify.MaxManifestBytes, "release manifest")
 	if err != nil {
 		return err
 	}
-	rawSig, err := os.ReadFile(filepath.Join(*dir, releaseverify.ManifestSignatureFilename))
+	rawSig, err := releaseverify.ReadBoundedRegularFile(filepath.Join(*dir, releaseverify.ManifestSignatureFilename), releaseverify.MaxSignatureBytes, "release manifest signature")
 	if err != nil {
 		return err
 	}
-	pubRaw, err := os.ReadFile(*pubKeyFile)
+	pubRaw, err := releaseverify.ReadBoundedRegularFile(*pubKeyFile, releaseverify.MaxSignatureBytes, "public key")
 	if err != nil {
 		return err
 	}
@@ -326,6 +362,7 @@ func runVerifyNative(ctx context.Context, args []string) error {
 		return err
 	}
 
+	limits := effectiveToolArchiveLimits()
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rel := strings.TrimPrefix(r.URL.Path, "/download/"+*tag+"/")
@@ -333,28 +370,41 @@ func runVerifyNative(ctx context.Context, args []string) error {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		data, readErr := os.ReadFile(filepath.Join(serveDir, rel))
-		if readErr != nil {
+		maxBytes := limits.MaxCompressedBytes
+		kind := "compressed archive"
+		switch rel {
+		case releaseverify.ManifestFilename:
+			maxBytes = releaseverify.MaxManifestBytes
+			kind = "release manifest"
+		case releaseverify.ManifestSignatureFilename:
+			maxBytes = releaseverify.MaxSignatureBytes
+			kind = "release manifest signature"
+		}
+		f, limited, _, openErr := releaseverify.OpenBoundedRegularFile(filepath.Join(serveDir, rel), maxBytes, kind)
+		if openErr != nil {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
+		defer f.Close()
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(data)
+		_, _ = io.Copy(w, limited)
 	}))
 	defer srv.Close()
 
-	// Copy only the target archive into an isolated single-target dir for assembly.
+	// Copy only the target archive into an isolated single-target dir via bounded stream copy.
 	singleArchiveDir := filepath.Join(tmp, "single-archive")
 	if err := os.MkdirAll(singleArchiveDir, 0o700); err != nil {
 		return err
 	}
 	archiveName := releaseverify.ArchiveName(*tag, *goos, *goarch)
-	archiveBytes, err := os.ReadFile(filepath.Join(*archivesDir, archiveName))
-	if err != nil {
-		return fmt.Errorf("read %s: %w", archiveName, err)
-	}
-	if err := os.WriteFile(filepath.Join(singleArchiveDir, archiveName), archiveBytes, 0o600); err != nil {
-		return err
+	if _, err := releaseverify.CopyBoundedRegularFile(
+		filepath.Join(*archivesDir, archiveName),
+		filepath.Join(singleArchiveDir, archiveName),
+		limits.MaxCompressedBytes,
+		0o600,
+		"compressed archive",
+	); err != nil {
+		return fmt.Errorf("copy %s: %w", archiveName, err)
 	}
 
 	if _, err := releasepkg.AssembleRelease(releasepkg.AssembleOptions{
@@ -370,6 +420,7 @@ func runVerifyNative(ctx context.Context, args []string) error {
 		TestOnly:        true,
 		ArchivesDir:     singleArchiveDir,
 		OutputDir:       serveDir,
+		ArchiveLimits:   limits,
 	}); err != nil {
 		return err
 	}
@@ -382,6 +433,7 @@ func runVerifyNative(ctx context.Context, args []string) error {
 		GOARCH:            *goarch,
 		AllowTestOnly:     true,
 		AllowLoopbackHTTP: true,
+		ArchiveLimits:     limits,
 	}
 
 	for _, role := range []struct {
@@ -431,11 +483,12 @@ func runVerifyNative(ctx context.Context, args []string) error {
 }
 
 func verifyOverLoopback(ctx context.Context, assembledDir, repoSlug, tag string, trusted []releaseverify.TrustedKey, allowTest, runMatrix, runNegatives bool) (bool, bool, error) {
-	rawManifest, err := os.ReadFile(filepath.Join(assembledDir, releaseverify.ManifestFilename))
+	limits := effectiveToolArchiveLimits()
+	rawManifest, err := releaseverify.ReadBoundedRegularFile(filepath.Join(assembledDir, releaseverify.ManifestFilename), releaseverify.MaxManifestBytes, "release manifest")
 	if err != nil {
 		return false, false, err
 	}
-	rawSig, err := os.ReadFile(filepath.Join(assembledDir, releaseverify.ManifestSignatureFilename))
+	rawSig, err := releaseverify.ReadBoundedRegularFile(filepath.Join(assembledDir, releaseverify.ManifestSignatureFilename), releaseverify.MaxSignatureBytes, "release manifest signature")
 	if err != nil {
 		return false, false, err
 	}
@@ -463,15 +516,35 @@ func verifyOverLoopback(ctx context.Context, assembledDir, repoSlug, tag string,
 		Role:      releaseverify.KeyRoleRelease,
 	}
 
+	type boundedArchiveRef struct {
+		path     string
+		maxBytes int64
+	}
 	assets := map[string][]byte{}
+	archiveRefs := map[string]boundedArchiveRef{}
+	corruptArchiveURL := ""
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, ok := assets[r.URL.Path]
-		if !ok {
-			w.WriteHeader(http.StatusNotFound)
+		if body, ok := assets[r.URL.Path]; ok {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
 			return
 		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(body)
+		if ref, ok := archiveRefs[r.URL.Path]; ok {
+			f, limited, _, openErr := releaseverify.OpenBoundedRegularFile(ref.path, ref.maxBytes, "compressed archive")
+			if openErr != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			defer f.Close()
+			w.WriteHeader(http.StatusOK)
+			var dst io.Writer = w
+			if r.URL.Path == corruptArchiveURL {
+				dst = &corruptFirstByteWriter{w: w}
+			}
+			_, _ = io.Copy(dst, limited)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer srv.Close()
 
@@ -487,11 +560,21 @@ func verifyOverLoopback(ctx context.Context, assembledDir, repoSlug, tag string,
 		target := manifest.Targets[platform]
 		target.URL = releaseverify.FixedTagAssetURL(srv.URL+"/download", tag, target.Archive)
 		loopManifest.Targets[platform] = target
-		archiveBytes, readErr := os.ReadFile(filepath.Join(assembledDir, target.Archive))
-		if readErr != nil {
-			return false, false, fmt.Errorf("read %s: %w", target.Archive, readErr)
+		archiveLimit := limits.MaxCompressedBytes
+		if target.Size > 0 && target.Size < archiveLimit {
+			archiveLimit = target.Size
 		}
-		assets["/download/"+tag+"/"+target.Archive] = archiveBytes
+		archivePath := filepath.Join(assembledDir, target.Archive)
+		// Validate regular-file and compressed byte limit upfront before any read/serve.
+		f, _, _, openErr := releaseverify.OpenBoundedRegularFile(archivePath, archiveLimit, "compressed archive")
+		if openErr != nil {
+			return false, false, fmt.Errorf("open %s: %w", target.Archive, openErr)
+		}
+		_ = f.Close()
+		archiveRefs["/download/"+tag+"/"+target.Archive] = boundedArchiveRef{
+			path:     archivePath,
+			maxBytes: archiveLimit,
+		}
 	}
 	loopRawManifest, err := json.MarshalIndent(loopManifest, "", "  ")
 	if err != nil {
@@ -531,6 +614,7 @@ func verifyOverLoopback(ctx context.Context, assembledDir, repoSlug, tag string,
 				GOARCH:            goarch,
 				AllowTestOnly:     allowTest,
 				AllowLoopbackHTTP: true,
+				ArchiveLimits:     limits,
 			}
 			for _, role := range []struct {
 				name string
@@ -590,6 +674,7 @@ func verifyOverLoopback(ctx context.Context, assembledDir, repoSlug, tag string,
 			GOARCH:            negArch,
 			AllowTestOnly:     allowTest,
 			AllowLoopbackHTTP: true,
+			ArchiveLimits:     limits,
 		}
 
 		// Negative 1: tampered manifest fails signature before extraction.
@@ -608,12 +693,9 @@ func verifyOverLoopback(ctx context.Context, assembledDir, repoSlug, tag string,
 		}
 		assets["/download/"+tag+"/"+releaseverify.ManifestFilename] = origManifest
 
-		// Negative 2: tampered archive fails SHA-256 before extraction.
+		// Negative 2: tampered archive fails SHA-256 before extraction (streamed, no whole-file read).
 		archiveKey := "/download/" + tag + "/" + releaseverify.ArchiveName(tag, negOS, negArch)
-		origArchive := assets[archiveKey]
-		corruptArchive := append([]byte(nil), origArchive...)
-		corruptArchive[len(corruptArchive)-1] ^= 0xff
-		assets[archiveKey] = corruptArchive
+		corruptArchiveURL = archiveKey
 		b, sk, w, err = makeStage("tampered-archive")
 		if err != nil {
 			return ranMatrix, false, err
@@ -624,7 +706,7 @@ func verifyOverLoopback(ctx context.Context, assembledDir, repoSlug, tag string,
 		if entries, _ := os.ReadDir(b); len(entries) != 0 {
 			return ranMatrix, false, errors.New("negative control failed: tampered archive extracted files")
 		}
-		assets[archiveKey] = origArchive
+		corruptArchiveURL = ""
 
 		// Negative 3: wrong/untrusted key fails verification.
 		wrongClient := *negClient
