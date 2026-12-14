@@ -59,11 +59,6 @@ detail starts with `wefty needs this tool`, because `wefty exec` and
 `wefty upgrade` use it. The other details start with `tool for your work
 (advisory)`; the `go` detail adds that `wefty upgrade` also builds with it.
 Check names stay `tool:NAME`. Plain doctor text keeps its original bytes.
-Fleet doctor also emits an advisory `wefty-update` finding backed by the cached
-signed update check (`docs/contracts/release-verification.md`) without changing
-`healthy` or the exit code (reporting `warning` when a newer verified release
-exists, and informational `ok` when up to date, non-release, disabled, or
-unverified — never falsely assuming up to date when offline or unverified).
 Other findings retain their existing severity and effect.
 
 ## Report and exits

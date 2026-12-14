@@ -28,7 +28,7 @@ jobs:
       - name: Run release verifier, packager, and workflow contract tests
         run: |
           go tool actionlint
-          go test -count=1 ./internal/releaseverify/... ./internal/releasepkg/...
+          go test -count=1 ./internal/releaseverify/... ./internal/releasepkg/... ./scripts/release-tool/...
           go test -count=1 ./scripts -run '^(TestReleaseWorkflow|TestWorkflowActionPinsAgree|TestGoVersionPinsMoveWithGoMod)'
 
   release-matrix-build:
@@ -55,7 +55,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
-      - name: Build synthetic release archives for matrix targets
+      - name: Build and verify actual release archives for matrix targets
         env:
           TARGET_LIST: ${{ matrix.targets }}
           COMMIT_SHA: ${{ github.sha }}
@@ -76,9 +76,14 @@ jobs:
               --goarch "$target_arch" \
               --allow-test-tag \
               --out-dir "$out_dir"
+            go run ./scripts/release-tool verify-native \
+              --repo-root . \
+              --archives-dir "$out_dir" \
+              --tag "$tag" \
+              --commit "$COMMIT_SHA" \
+              --goos "$target_os" \
+              --goarch "$target_arch"
           done
-      - name: Run isolated real-binary install.sh positive and negative E2E
-        run: WEFTY_E2E_REAL_BUILD=1 bash scripts/test-install-release.sh
       - name: Upload synthetic target archives for matrix verification
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -105,7 +110,7 @@ jobs:
           pattern: synthetic-release-*
           merge-multiple: true
           path: ${{ runner.temp }}/all-archives
-      - name: Assemble 4-target test-signed manifest and verify offline
+      - name: Assemble 4-target test-signed manifest and verify all targets, roles, and negative controls
         env:
           COMMIT_SHA: ${{ github.sha }}
         run: |
@@ -124,14 +129,15 @@ jobs:
             --key-id "wefty-ci-ephemeral" \
             --private-key-file "${RUNNER_TEMP}/ephemeral_test_key" \
             --test-only \
-            --require-full-matrix \
-            --install-template install.sh
+            --require-full-matrix
           go run ./scripts/release-tool verify \
             --dir "$out_dir" \
             --tag "$tag" \
             --public-key-file "${RUNNER_TEMP}/ephemeral_test_key.pub" \
             --key-id "wefty-ci-ephemeral" \
-            --allow-test-only
+            --allow-test-only \
+            --verify-all-targets \
+            --verify-negative-controls
           (cd "$out_dir" && sha256sum -c SHA256SUMS)
           ssh-keygen -Y verify \
             -f "$out_dir/test-allowed-signers" \

@@ -18,7 +18,6 @@ import (
 	"github.com/Derek-X-Wang/wefty/internal/connprofile"
 	"github.com/Derek-X-Wang/wefty/internal/fabricconfig"
 	"github.com/Derek-X-Wang/wefty/internal/launchagent"
-	"github.com/Derek-X-Wang/wefty/internal/releaseverify"
 	"github.com/Derek-X-Wang/wefty/internal/serviceplan"
 	"github.com/Derek-X-Wang/wefty/l1"
 	"github.com/Derek-X-Wang/wefty/runner/ocicontrol"
@@ -34,7 +33,6 @@ type plainDoctorReport struct {
 	rollingStatusFields
 	Role           serviceplan.Role      `json:"role,omitempty"`
 	PolicyEvidence []setupReadinessCheck `json:"policy_evidence,omitempty"`
-	UpdateCheck    *updateCheckResult    `json:"update_check,omitempty"`
 	Version        int                   `json:"version"`
 	Install        string                `json:"install"`
 	Healthy        bool                  `json:"healthy"`
@@ -66,12 +64,6 @@ func executePlainDoctor(ctx context.Context, options globalOptions, args []strin
 				if _, err := fmt.Fprintf(stdout, "  Fix: %s\n", finding.Fix); err != nil {
 					return err
 				}
-			}
-		}
-		if report.UpdateCheck != nil && report.UpdateCheck.State == updateStateAvailable {
-			if _, err := fmt.Fprintf(stdout, "wefty-update\twarning\tnewer signed release %s is available (installed %s)\n  Fix: run `wefty upgrade --version %s`\n",
-				report.UpdateCheck.LatestVersion, report.UpdateCheck.CurrentVersion, report.UpdateCheck.LatestVersion); err != nil {
-				return err
 			}
 		}
 	}
@@ -277,23 +269,6 @@ func runPlainDoctor(ctx context.Context, host setupHost, options globalOptions) 
 			severity, detail = "error", "missing or stale skill copy at "+filepath.Join(home, name)
 		}
 		add("skill:"+name, severity, detail, "run `wefty setup` from the installed version to refresh the skill copies")
-	}
-	if host.updateClient != nil || releaseverify.SignedReleasesActive() {
-		client := host.updateClient
-		if client == nil {
-			client = releaseverify.DefaultClient()
-			if host.goos != "" {
-				client.GOOS = host.goos
-			}
-		}
-		res := checkUpdateAdvisory(budget, paths.config, client, installedStackVersion(paths.nodeConfig), time.Now().UTC(), updateCheckStatusLimit)
-		report.UpdateCheck = &res
-	} else if cached, ok := readUpdateCheckCache(paths.config); ok {
-		now := time.Now().UTC()
-		if age := now.Sub(cached.CheckedAt); age >= 0 && age < updateCheckCacheTTL && cached.CurrentVersion == resolveCurrentVersion(installedStackVersion(paths.nodeConfig)) {
-			cached.Cached = true
-			report.UpdateCheck = &cached
-		}
 	}
 	return report
 }

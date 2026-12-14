@@ -30,7 +30,6 @@ import (
 	"github.com/Derek-X-Wang/wefty/internal/durable"
 	"github.com/Derek-X-Wang/wefty/internal/fabricconfig"
 	"github.com/Derek-X-Wang/wefty/internal/launchagent"
-	"github.com/Derek-X-Wang/wefty/internal/releaseverify"
 	"github.com/Derek-X-Wang/wefty/internal/serviceplan"
 	"github.com/Derek-X-Wang/wefty/internal/systemduser"
 	"github.com/Derek-X-Wang/wefty/l1"
@@ -129,7 +128,6 @@ type setupHost struct {
 	// versionProbeBudget shortens setupVersionProbeBudget in tests; zero uses it.
 	versionProbeBudget time.Duration
 	upgrade            *upgradeHost
-	updateClient       *releaseverify.Client
 }
 
 type setupRequest struct {
@@ -152,10 +150,6 @@ type setupRequest struct {
 	from                string
 	nodeID              string
 	installedVersion    string
-	installSource       string
-	releaseCommit       string
-	manifestSHA256      string
-	signingKeyID        string
 	skillSource         fs.FS
 	beforeWrites        func() error
 	beforeService       func(int) error
@@ -792,27 +786,13 @@ func runSetup(ctx context.Context, host setupHost, request setupRequest) (setupR
 			change: "installed " + filepath.Join(paths.bin, name)}}, files...)
 	}
 	previous := setupManifest{Version: 1, Files: map[string]string{}}
-	manifest := setupManifest{
-		Computer:           request.computer.recorded(),
-		Version:            1,
-		InstalledVersion:   request.installedVersion,
-		AntiDowngradeFloor: maxSemVerTag(request.installedVersion),
-		InstallSource:      request.installSource,
-		ReleaseCommit:      request.releaseCommit,
-		ManifestSHA256:     request.manifestSHA256,
-		SigningKeyID:       request.signingKeyID,
-		UpgradeSource:      request.installedVersion != "" && request.installSource != "release",
-		Files:              map[string]string{},
-	}
+	manifest := setupManifest{Computer: request.computer.recorded(), Version: 1, InstalledVersion: request.installedVersion, UpgradeSource: request.installedVersion != "", Files: map[string]string{}}
 	if host.proof {
 		manifest.ProofRoot = filepath.Join(paths.home, proofInstallRelative)
 	}
 	if payload, err := homeRoot.ReadFile(filepath.Join(paths.configRel, setupManifestName)); err == nil {
 		if json.Unmarshal(payload, &previous) == nil && previous.Version == 1 {
 			manifest.Role = previous.Role
-			if request.installSource == "release" {
-				manifest.UpgradeSource = previous.UpgradeSource
-			}
 			if request.installedVersion == "" {
 				manifest.UpgradeSource = previous.UpgradeSource
 				unchanged := true
@@ -823,11 +803,6 @@ func runSetup(ctx context.Context, host setupHost, request setupRequest) (setupR
 				}
 				if unchanged {
 					manifest.InstalledVersion = previous.InstalledVersion
-					manifest.AntiDowngradeFloor = previous.AntiDowngradeFloor
-					manifest.InstallSource = previous.InstallSource
-					manifest.ReleaseCommit = previous.ReleaseCommit
-					manifest.ManifestSHA256 = previous.ManifestSHA256
-					manifest.SigningKeyID = previous.SigningKeyID
 				}
 			}
 			for name, digest := range previous.Files {

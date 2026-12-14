@@ -1,8 +1,11 @@
-# Signed release verification and update checks
+# Signed release packaging and verification (Stage 1A)
 
-This contract specifies how Wefty packages, verifies, installs, upgrades from,
-and checks for signed GitHub Releases (`#1726`) without requiring a local Go
-toolchain or Git checkout on target machines.
+This contract specifies Wefty's secretless release packaging, signed manifest
+verification, bounded archive extraction, and PR validation CI (`#1726`,
+Stage 1A). User-facing installer, signed `wefty upgrade`, and advisory update
+checks are staged separately in Stage 1B; existing `wefty setup`, `wefty
+upgrade`, `wefty status`, and `wefty doctor` behavior and documentation remain
+unchanged in this stage.
 
 ## Scope and supported platforms
 
@@ -15,13 +18,13 @@ Wefty v1 releases ship four Unix platform archives only:
 
 Windows is explicitly excluded. All four Wefty product binaries depend on POSIX
 primitives, Unix domain sockets, `flock`, and launchd/systemd service managers;
-both packaging (`internal/releasepkg`) and verification (`internal/releaseverify`,
-`install.sh`) refuse Windows targets fail-closed.
+both packaging (`internal/releasepkg`) and verification (`internal/releaseverify`)
+refuse Windows targets fail-closed.
 
 ## Release asset matrix and role isolation
 
 Each release tag `<tag>` (`vX.Y.Z` for stable, `vX.Y.Z-(alpha|beta|rc).N` for
-prerelease) publishes:
+prerelease) packages:
 
 1. Four deterministic `.tar.gz` platform archives:
    `wefty_<tag>_<os>_<arch>.tar.gz`, each containing only root-free regular
@@ -44,16 +47,19 @@ prerelease) publishes:
    `wefty-release-manifest.json`.
 4. `SHA256SUMS` — sorted `<sha256>  <filename>` checksums for all four archives
    and `wefty-release-manifest.json`.
-5. `install.sh` — POSIX `sh` bootstrap installer frozen to `<tag>` with the
-   matching embedded `allowed_signers` public keys.
 
-Role isolation is preserved during extraction and installation:
+The four product entry points (`cmd/wefty`, `cmd/wefty-l1`, `cmd/wefty-l3`,
+`cmd/wefty-agent`) accept additive `-X main.version=<tag> -X main.commit=<sha>`
+linker metadata without altering `--version` output contracts (stdout remains
+the exact version string).
 
-- `control-plane` and `legacy-plain` stage and install all four binaries
-  (`wefty`, `wefty-l1`, `wefty-l3`, `wefty-agent`) plus `skills/wefty/SKILL.md`.
-- `join` stages and installs only `wefty` and `wefty-agent` plus
-  `skills/wefty/SKILL.md`; `wefty-l1` and `wefty-l3` are never extracted into
-  staging or installed into `~/.local/bin`.
+Role isolation is enforced by `internal/releaseverify` during extraction and
+staging:
+
+- `control-plane` stages all four binaries (`wefty`, `wefty-l1`, `wefty-l3`,
+  `wefty-agent`) plus `skills/wefty/SKILL.md`.
+- `join` stages only `wefty` and `wefty-agent` plus `skills/wefty/SKILL.md`;
+  `wefty-l1` and `wefty-l3` are never extracted into staging.
 
 ## Fixed-version URLs vs signed content vs immutable release mechanics
 
@@ -63,79 +69,48 @@ repoint an unprotected tag or replace assets in an unprotected release. Wefty
 separates three distinct guarantees:
 
 1. **Fixed-version addressing:** Downloads never use floating
-   `/releases/latest/download/...` paths. When `--version` is omitted, discovery
-   queries `https://api.github.com/repos/Derek-X-Wang/wefty/releases/latest`
-   (strictly `api.github.com`, HTTPS-only, rejecting `draft` and `prerelease`),
-   extracts a valid SemVer tag, and constructs fixed-version URLs under
+   `/releases/latest/download/...` paths. Latest discovery queries
+   `https://api.github.com/repos/Derek-X-Wang/wefty/releases/latest` (strictly
+   `api.github.com`, HTTPS-only, rejecting `draft` and `prerelease`), extracts
+   a valid SemVer tag, and constructs fixed-version URLs under
    `https://github.com/Derek-X-Wang/wefty/releases/download/<tag>/...`. Every
    redirect hop is checked against the explicit allowlist (`github.com`,
    `objects.githubusercontent.com`, `release-assets.githubusercontent.com`).
 2. **Cryptographically signed content:** Before downloading or extracting any
-   archive, the verifier checks the OpenSSH `sshsig` Ed25519 signature over the
-   exact manifest bytes against compiled-in `TrustedKeys` (or `install.sh`'s
-   embedded `allowed_signers`), validates `repo`, `tag`, `version`, `channel`,
-   `commit`, `test_only == false`, anti-rollback SemVer precedence, and exact
-   target URL, then verifies the tarball's exact byte size and SHA-256, then
-   verifies every extracted binary and skill SHA-256, executable header
-   (Mach-O on darwin, ELF on linux), macOS `codesign --verify --strict` +
-   `TeamIdentifier` (when `apple_notarized: true`), and `--version` output.
+   archive, `internal/releaseverify` checks the OpenSSH `sshsig` Ed25519
+   signature over the exact manifest bytes against configured `TrustedKeys`,
+   validates `repo`, `tag`, `version`, `channel`, `commit`, `test_only == false`,
+   anti-rollback SemVer precedence, and exact target URL, then verifies the
+   tarball's exact byte size and SHA-256, then verifies every extracted binary
+   and skill SHA-256, executable header (Mach-O on darwin, ELF on linux), and
+   macOS `codesign --verify --strict` + `TeamIdentifier` (when
+   `apple_notarized: true`).
 3. **Server-side tag and release immutability (Gate 2):** Tag protection
    rulesets on `v*` (forbidding tag deletion and force-push) and immutable
    GitHub Release settings are configured by the owner in Gate 2 before any
    production release is tagged.
 
-## Verify-before-extract, archive safety, and interrupted upgrades
+## Verify-before-extract, assembler validation, and archive safety
 
-Every verification failure occurs inside a private temporary staging directory
-(`0700`) before admission drain or installed-file writes:
+Both `internal/releasepkg` (before signing) and `internal/releaseverify`
+(before extraction) share the same path-allowlist and Mach-O/ELF executable
+header checks:
 
-- Tarballs are downloaded with hard byte caps (independent of `Content-Length`)
-  and per-hop HTTPS redirect host validation (both Go and `install.sh` validate
-  every redirect hop against the same host allowlist; `install.sh` never uses
-  uncontrolled `curl --location`).
-- Tarballs are size- and SHA-256-verified before decompression, and
-  decompression is hard-capped at 512 MiB (256 MiB per file) in both Go and
-  `install.sh`.
-- Confined extraction (`os.OpenRoot` in Go; pre-extract listing audit + role-
-  selective `tar -xf` in `install.sh`) rejects symlinks, hardlinks, device
-  nodes, FIFOs, `..` traversals, absolute paths, backslashes, duplicate entries,
-  decompression bombs, and any path outside the fixed allowlist.
-- Fleet signed-release verification runs BEFORE retiring a completed plain
-  conversion record so verification failure leaves conversion records untouched.
-- If a later activation failure refuses rollback (retaining newly written
-  binaries on disk), `setup-files.json` clears `installed_version` without
-  claiming a completed install while preserving `anti_downgrade_floor` at the
-  highest verified SemVer version so subsequent upgrades still refuse silent
-  downgrades unless `--allow-downgrade` is passed.
-- In `install.sh`, existing `$WEFTY_INSTALL_DIR/wefty --version` is checked for
-  SemVer anti-downgrade (requiring `--allow-downgrade` to install an older
-  version), and installation uses two-phase staging + backup + automatic
-  rollback if a later binary replacement fails.
-- Stale `.upgrade-*` staging directories left by an interrupted download or
-  extraction are removed under setup's exclusive installation lock before the
-  next upgrade begins.
-- Any verification failure removes the staging directory, leaves installed
-  binaries, receipts, skills, services, and databases completely untouched, and
-  **never** implicitly falls back to unsigned downloads or building from source.
+- The assembler rejects unexpected/mislabeled archive filenames in `ArchivesDir`,
+  duplicate tar entries, non-regular entries (symlinks, hardlinks, devices,
+  FIFOs), path traversals, mislabeled cross-platform binaries, missing required
+  files, and `apple_notarized: true` without `apple_team_id` **before** signing
+  or writing outputs.
+- `internal/releaseverify` enforces hard download byte caps (independent of
+  `Content-Length`), per-hop HTTPS redirect host validation, exact archive size
+  and SHA-256 verification before decompression, hard decompression caps
+  (512 MiB total, 256 MiB per file), and confined extraction via `os.OpenRoot`
+  that rejects symlinks, hardlinks, device nodes, FIFOs, `..` traversals,
+  absolute paths, backslashes, duplicate entries, and any path outside the
+  fixed allowlist.
+- Production clients reject `test_only: true` manifests unconditionally.
 
-## Bootstrap verifier environment and fail-closed compatibility path
-
-`install.sh` requires OpenSSH `ssh-keygen` >= 8.2 supporting `-Y verify`
-(pre-installed on macOS 12+ and standard on Ubuntu 20.04+ / Debian 11+ with
-`openssh-client`, matching Wefty's minimum Linux `systemd >= 242` floor).
-
-If `ssh-keygen` is missing or too old to support `-Y verify`, `install.sh` fails
-closed before downloading or writing any files, with no unsigned fallback and no
-implicit source fallback. The documented fail-closed compatibility path is:
-
-1. Install `openssh-client` (>= 8.2) on Linux and rerun `install.sh`; or
-2. On a minimal or air-gapped host where OpenSSH >= 8.2 cannot be installed,
-   verify `wefty-release-manifest.json`, `wefty-release-manifest.json.sig`, and
-   the platform tarball on another trusted machine that has OpenSSH >= 8.2 (or
-   an existing `wefty` binary), transfer the verified tarball to the target
-   host, and install with `wefty setup`.
-
-## Keyset lifecycle, rotation, and Gate 1 state
+## Keyset lifecycle and decoupled rollout flags
 
 `internal/releaseverify.TrustedKeys` holds a structured keyset (`active` or
 `retiring`, role `release` or `recovery`, optional `not_before`/`not_after`):
@@ -145,62 +120,91 @@ implicit source fallback. The documented fail-closed compatibility path is:
   then remove old key in the next release).
 - An offline `recovery` key is reserved for emergency revocation of a
   compromised CI signing key without manual reinstalls.
-- **Decoupled inactive rollout state (`DefaultToSignedReleases` vs
-  `TrustedKeys`):** `TrustedKeys` in `internal/releaseverify/keys.go` and the
-  `allowed_signers` block in `install.sh` are intentionally empty until Gate 2
-  key setup, AND default activation is separately gated by
-  `releaseverify.DefaultToSignedReleases` (`false` in Gate 1 and Gate 2 until
-  separately approved after a real stable release is verified in Gate 3/4).
-  `SignedReleasesActive()` is true only when BOTH `DefaultToSignedReleases` is
-  true AND `len(TrustedKeys) > 0`. While inactive:
-  - Bare `wefty upgrade` (plain and fleet, including `--yes`) selects the
-    existing source-upgrade path upfront so existing installations and default
-    upgrade instructions remain usable across Gate 1 merge and Gate 2 key
-    embedding, with zero GitHub Releases contact.
-  - Explicit signed-release invocations (`wefty upgrade --release`,
-    `wefty upgrade --version TAG`, and `install.sh`) always enter signed mode
-    and **fail closed**, never switching to source on error.
-  - `wefty status` and `wefty doctor` make zero automatic outbound GitHub
-    requests (`status` omits `update_check` and keeps exact normal output/exit;
-    `doctor` emits informational `unverified` with `healthy: true`).
-  - Once separately approved after a verified stable release exists
-    (`DefaultToSignedReleases = true` with embedded `TrustedKeys`), bare
-    `wefty upgrade` defaults to signed releases and fails closed on any
-    verification error (never falling back to source), while `--from-source`
-    and `--commit SHA` remain explicit developer routes.
-  - Isolated tests and `.github/workflows/release-validate.yml` exercise the
-    full flow with ephemeral keys generated in temporary directories and
-    `test_only: true` manifests, which production verifiers always reject.
+- In Stage 1A (and until Gate 2 key setup), `TrustedKeys` is intentionally
+  empty and `DefaultToSignedReleases` is `false`. `SignedReleasesActive()`
+  returns `true` only when both `DefaultToSignedReleases` is `true` and
+  `len(TrustedKeys) > 0`, keeping key embedding (Gate 2) decoupled from default
+  rollout activation (Gate 3/4).
 
-## Advisory update checks (never auto-upgrades)
-
-Update checks never download binary tarballs and never mutate the installation:
-
-- `wefty upgrade --check`: runs a live, uncached signed manifest check (exit 0;
-  JSON exposes `update_check`).
-- `wefty status`: reads the 24-hour cache (`~/.config/wefty/update-check.json`,
-  mode `0600`) or runs a bounded 2-second check when trusted keys exist; text
-  output adds a line only when a newer verified stable release is available,
-  leaving normal status text and exit codes unchanged otherwise.
-- `wefty doctor`: emits an advisory `wefty-update` finding (`warning` when a
-  newer verified release exists; informational `ok` when up to date,
-  non-release build, disabled, or unverified). It never flips `healthy` to
-  `false` or changes exit codes.
-- `WEFTY_NO_UPDATE_CHECK=1` disables outbound update checks (`state: "disabled"`).
-- Offline, timeout, HTTP error, bad signature, or unconfigured keys always
-  report `state: "unverified"` with a concise `reason` — never `"up_to_date"`.
-- Non-release builds (`dev` or commit SHA) report `state: "non_release_build"`
-  alongside the verified `latest_version`.
-- Installed SemVer versions newer than the latest verified stable release
-  report `state: "ahead_of_latest"` (distinct from `"up_to_date"` and without
-  offering a downgrade hint).
-
-## Stage separation (Gate 1 vs Gates 2–4)
+## Stage 1A CI and incomplete release template
 
 - `.github/workflows/release-validate.yml` runs on PRs and `main` with strictly
-  `permissions: { contents: read }`, zero secrets, zero environments, and zero
-  release publication paths.
+  `permissions: { contents: read }`, `persist-credentials: false`,
+  `go-version-file: go.mod`, 40-hex SHA-pinned actions, zero secrets, zero
+  environments, and zero release publication paths.
+- It builds actual Wefty binaries for all four Unix targets (`linux/amd64`,
+  `linux/arm64`, `darwin/arm64`, `darwin/amd64`), verifies native staging, role
+  isolation (`control-plane` vs `join`), and live `--version` execution per
+  runner, assembles a 4-target ephemeral test-signed manifest, and verifies
+  signature, `SHA256SUMS`, OpenSSH `ssh-keygen -Y verify` interoperability,
+  all four targets/roles over isolated loopback HTTP, and negative controls
+  (tampered manifest, tampered archive, untrusted key, wrong tag identity, and
+  unsupported Windows target).
 - `docs/release/release.yml.template` documents the future `v*` tag-triggered
-  draft-release workflow (isolated Linux/macOS signing and publish Environments,
-  Apple Developer ID + `notarytool`, `gh release create --draft`). It remains
-  inactive outside `.github/workflows/` until separate owner approval in Gate 2.
+  draft-release workflow (isolated `release-macos-signing` and `release-publish`
+  Environments, Apple Developer ID + `notarytool`, `gh release create --draft`).
+  It lives outside `.github/workflows/` and begins with an explicit fail-closed
+  `INCOMPLETE_TEMPLATE_DO_NOT_ACTIVATE` step so it cannot execute or publish
+  even if copied prematurely.
+
+## Stage 1B reuse record and deferred scope (not shipped in Stage 1A)
+
+To keep PR review bounded while preserving prior implementation work in git
+history without force-pushing, Stage 1B (user-facing installer, CLI signed
+upgrades, advisory update checks, and transactional upgrade state) is deferred
+to a follow-up PR.
+
+### Exact branch commits and paths preserved for Stage 1B reuse
+
+Both commits remain reachable on branch `brain/wefty-1726-implement` before the
+Stage 1A scoping commit:
+
+- `fdd39b29545d886274209d6e9143adcd901aeb05` — initial Gate 1 CLI, installer,
+  advisory update check, and doc integration.
+- `3a6c182c98600cb094a31baf91e5f674330884a9` — Round 1 hardening (decoupled
+  `DefaultToSignedReleases`, fleet verify-before-conversion-retire ordering,
+  refused-rollback `anti_downgrade_floor` preservation, `ahead_of_latest`
+  advisory state, per-hop redirect validation, and assembler hardening).
+
+Specific deferred paths to draw from and refine in Stage 1B:
+
+- Signed CLI upgrade & transactional replacement/rollback:
+  `cmd/wefty/upgrade_release.go`, `cmd/wefty/upgrade_release_test.go`,
+  `cmd/wefty/upgrade_command.go`, `cmd/wefty/upgrade_fleet.go`,
+  `cmd/wefty/setup_remove.go`, `cmd/wefty/setup_command.go`,
+  `cmd/wefty/json_flags.go`
+- Advisory update checks (never auto-upgrades, offline/error -> `unverified`,
+  `ahead_of_latest`, `WEFTY_NO_UPDATE_CHECK=1`, zero outbound contact while
+  inactive):
+  `cmd/wefty/update_check.go`, `cmd/wefty/update_check_test.go`,
+  `cmd/wefty/status_command.go`, `cmd/wefty/status_versions.go`,
+  `cmd/wefty/fleet_doctor.go`, `cmd/wefty/plain_node_doctor.go`,
+  `cmd/wefty/client.go`
+- User-facing CLI contracts and docs:
+  `docs/contracts/plain-node-upgrade.md`, `docs/contracts/fleet-upgrade.md`,
+  `docs/contracts/fleet-doctor.md`, `README.md`, `SECURITY.md`
+- Bootstrap installer reference (to be replaced by a thin pinned verifier rather
+  than duplicating Go verification in POSIX shell):
+  `install.sh`, `scripts/test-install-release.sh`
+
+### First-download trust options to decide and prove in Stage 1B
+
+Zero-Go target machines installing Wefty for the first time must never execute
+an unauthenticated downloaded binary. Stage 1B will implement and prove:
+
+1. **Recommended primary path — thin version-pinned POSIX bootstrap + single Go
+   verifier:** A small `install.sh` pinned to `<tag>` and embedded
+   `allowed_signers` verifies the detached `sshsig` manifest with OpenSSH
+   `ssh-keygen -Y verify` (>= 8.2), verifies the exact archive SHA-256 and
+   bounded extraction of ONLY `bin/wefty` (or a signed standalone `wefty`
+   binary), checks its exact SHA-256 from the signed manifest, and ONLY THEN
+   executes that verified `wefty` binary to perform full archive verification,
+   role-selective staging, SemVer anti-downgrade, and atomic/transactional
+   installation/rollback. This avoids duplicating manifest parsing, redirect
+   enforcement, role extraction, and rollback state machines in shell while
+   requiring zero Go toolchain on target hosts.
+2. **Fail-closed compatibility path for hosts without OpenSSH >= 8.2:** Refuse
+   unsigned downloads and refuse implicit source fallback. Operators either
+   install `openssh-client` (>= 8.2) or verify the signed manifest + tarball
+   offline on another trusted machine (with OpenSSH >= 8.2 or an existing
+   `wefty` binary) and transfer the verified archive for local installation.

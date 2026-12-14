@@ -223,7 +223,7 @@ func PackageTargetArchive(opts TargetBuildOptions, binDir string) (TargetMetadat
 }
 
 // AssembleOptions configures generating the canonical signed release manifest,
-// detached signature, SHA256SUMS, and version-pinned install.sh from packaged tarballs.
+// detached signature, and SHA256SUMS from packaged tarballs.
 type AssembleOptions struct {
 	Repo              string
 	Tag               string
@@ -238,24 +238,21 @@ type AssembleOptions struct {
 	RequireFullMatrix bool
 	ArchivesDir       string
 	OutputDir         string
-	InstallTemplate   string // path to repo install.sh (optional; skipped if empty)
 	AppleNotarized    map[string]bool
 	AppleTeamID       string
 }
 
 // AssembleResult reports the paths and manifest produced by AssembleRelease.
 type AssembleResult struct {
-	Manifest          releaseverify.Manifest
-	ManifestPath      string
-	SignaturePath     string
-	SHA256SumsPath    string
-	InstallScriptPath string
+	Manifest       releaseverify.Manifest
+	ManifestPath   string
+	SignaturePath  string
+	SHA256SumsPath string
 }
 
 // AssembleRelease re-hashes all packaged platform archives and inner files directly
 // from disk, constructs the canonical manifest, signs it with OpenSSH SSHSIG,
-// verifies the signature back against TrustedKeys, writes SHA256SUMS, and renders
-// a version-pinned install.sh.
+// verifies the signature back against TrustedKeys, and writes SHA256SUMS.
 func AssembleRelease(opts AssembleOptions) (AssembleResult, error) {
 	if opts.Repo == "" {
 		opts.Repo = releaseverify.DefaultRepo
@@ -453,52 +450,7 @@ func AssembleRelease(opts AssembleOptions) (AssembleResult, error) {
 		SignaturePath:  sigPath,
 		SHA256SumsPath: sumsPath,
 	}
-	if opts.InstallTemplate != "" {
-		rendered, err := RenderInstallScript(opts.InstallTemplate, opts.Tag, opts.TrustedKeys)
-		if err != nil {
-			return AssembleResult{}, err
-		}
-		installPath := filepath.Join(opts.OutputDir, "install.sh")
-		if err := os.WriteFile(installPath, rendered, 0o755); err != nil {
-			return AssembleResult{}, err
-		}
-		result.InstallScriptPath = installPath
-	}
 	return result, nil
-}
-
-// RenderInstallScript freezes install.sh for a specific tag and embedded allowed_signers.
-func RenderInstallScript(templatePath, tag string, keys []releaseverify.TrustedKey) ([]byte, error) {
-	raw, err := os.ReadFile(templatePath)
-	if err != nil {
-		return nil, err
-	}
-	var signers []string
-	for _, k := range keys {
-		line, err := releaseverify.AllowedSignersLine(k)
-		if err != nil {
-			return nil, err
-		}
-		signers = append(signers, line)
-	}
-	text := string(raw)
-	const versionPlaceholder = `WEFTY_DEFAULT_VERSION=""`
-	const signersBegin = "# BEGIN WEFTY ALLOWED SIGNERS"
-	const signersEnd = "# END WEFTY ALLOWED SIGNERS"
-	if !strings.Contains(text, versionPlaceholder) {
-		return nil, errors.New("install.sh template missing WEFTY_DEFAULT_VERSION placeholder")
-	}
-	startIdx := strings.Index(text, signersBegin)
-	endIdx := strings.Index(text, signersEnd)
-	if startIdx < 0 || endIdx < 0 || endIdx < startIdx {
-		return nil, errors.New("install.sh template missing ALLOWED SIGNERS markers")
-	}
-	text = strings.Replace(text, versionPlaceholder, fmt.Sprintf("WEFTY_DEFAULT_VERSION=%q", tag), 1)
-	startIdx = strings.Index(text, signersBegin)
-	endIdx = strings.Index(text, signersEnd)
-	block := signersBegin + "\n" + strings.Join(signers, "\n") + "\n" + signersEnd
-	text = text[:startIdx] + block + text[endIdx+len(signersEnd):]
-	return []byte(text), nil
 }
 
 // ParseOpenSSHPrivateKey parses an unencrypted OpenSSH Ed25519 private key file.

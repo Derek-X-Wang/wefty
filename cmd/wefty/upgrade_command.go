@@ -30,7 +30,6 @@ import (
 	"github.com/Derek-X-Wang/wefty/internal/fabricconfig"
 	"github.com/Derek-X-Wang/wefty/internal/hostboot"
 	"github.com/Derek-X-Wang/wefty/internal/launchagent"
-	"github.com/Derek-X-Wang/wefty/internal/releaseverify"
 	"github.com/Derek-X-Wang/wefty/internal/upgradecompat"
 	"github.com/Derek-X-Wang/wefty/internal/upgradestate"
 	"github.com/Derek-X-Wang/wefty/l1"
@@ -73,18 +72,8 @@ type upgradeHost struct {
 	writeDrain func(context.Context, string, *upgradeDrainReceipt) error
 	remote     string
 	// pin is the operator's --commit: a full lowercase commit that the fetched
-	// main must contain. Empty means build the fetched main when fromSource is set.
-	pin string
-	// fromSource explicitly selects the developer source-build route (--from-source
-	// or --commit). requestRelease (--release) and releaseVersion (--version TAG)
-	// explicitly select signed-release mode and always fail closed. Bare
-	// `wefty upgrade` selects signed mode only when releaseverify.SignedReleasesActive()
-	// is true (or an explicit releaseClient is injected in tests).
-	fromSource       bool
-	requestRelease   bool
-	releaseVersion   string
-	allowDowngrade   bool
-	releaseClient    *releaseverify.Client
+	// main must contain. Empty means build the fetched main.
+	pin              string
 	build            func(context.Context, string, string, string, string) error
 	command          func(context.Context, string, []string, string, ...string) ([]byte, error)
 	observe          func(context.Context, connprofile.Profile) (l1.Node, error)
@@ -127,83 +116,42 @@ func executeUpgrade(ctx context.Context, options globalOptions, args []string, s
 	rolling := flags.Bool("rolling", false, "opt in to plain Mac rolling activation (temporary until attended acceptance)")
 	yes := flags.Bool("yes", false, "replace the node agent even when work is running; one-shot attempts end")
 	drainTimeout := flags.Duration("drain-timeout", upgradeDrainTimeout, "wait at most this long for one-shot attempts to finish")
-	pin := flags.String("commit", "", "install exactly this full commit from source; refuse unless the fetched main contains it")
-	fromSource := flags.Bool("from-source", false, "build latest main from source instead of installing a signed GitHub Release")
-	requestRelease := flags.Bool("release", false, "install the latest signed GitHub Release (fails closed if signing keys are unavailable)")
-	releaseVersion := flags.String("version", "", "install this exact signed GitHub Release tag (e.g. v0.2.0)")
-	allowDowngrade := flags.Bool("allow-downgrade", false, "allow installing an older signed release tag (requires --version)")
-	checkOnly := flags.Bool("check", false, "check the latest signed release without downloading binaries or mutating this machine")
+	pin := flags.String("commit", "", "install exactly this full commit; refuse unless the fetched main contains it")
 	if err := parseCommandFlags(flags, args, false); err != nil {
 		return flagUsageError(err)
 	}
 	if flags.NArg() != 0 {
-		return usageError("usage: wefty upgrade [--release | --version TAG [--allow-downgrade] | --check | --commit SHA | --from-source] [--rolling] [--yes] [--drain-timeout DURATION]")
+		return usageError("usage: wefty upgrade [--rolling] [--yes] [--drain-timeout DURATION] [--commit SHA]")
 	}
 	if *drainTimeout < upgradeDrainMinimum {
 		return usageError("--drain-timeout must be at least 10s")
 	}
 	pinned := false
-	versionSet := false
-	flags.Visit(func(f *flag.Flag) {
-		if f.Name == "commit" {
-			pinned = true
-		}
-		if f.Name == "version" {
-			versionSet = true
-		}
-	})
+	flags.Visit(func(f *flag.Flag) { pinned = pinned || f.Name == "commit" })
 	if pinned && !fullCommit(*pin) {
 		return usageError("--commit must be a full 40- or 64-character lowercase hex commit")
-	}
-	if versionSet {
-		if _, _, err := releaseverify.ParseReleaseTag(*releaseVersion); err != nil {
-			return usageError(err.Error())
-		}
-	}
-	modeCount := 0
-	for _, set := range []bool{pinned, *fromSource, *requestRelease, versionSet, *checkOnly} {
-		if set {
-			modeCount++
-		}
-	}
-	if modeCount > 1 {
-		return usageError("--release, --version, --check, --commit, and --from-source are mutually exclusive")
-	}
-	if *allowDowngrade && !versionSet {
-		return usageError("--allow-downgrade requires --version TAG")
 	}
 	host, err := realSetupHost()
 	if err != nil {
 		return err
 	}
-	if *checkOnly {
-		return executeUpgradeCheck(ctx, host, options, stdout)
-	}
-	return executeUpgradeWithHost(ctx, withUpgradeOptions(host, *rolling, *pin, *fromSource, *requestRelease, *releaseVersion, *allowDowngrade), options, *yes, stdout, stderr, *drainTimeout)
+	return executeUpgradeWithHost(ctx, withUpgradeFlags(host, *rolling, *pin), options, *yes, stdout, stderr, *drainTimeout)
 }
 
 // withUpgradeFlags records the requested flags on the host. A pin alone leaves
 // every operation unset, so a fleet role still selects its own callbacks.
 func withUpgradeFlags(host setupHost, rolling bool, pin string) setupHost {
-	return withUpgradeOptions(host, rolling, pin, false, false, "", false)
-}
-
-func withUpgradeOptions(host setupHost, rolling bool, pin string, fromSource bool, requestRelease bool, releaseVersion string, allowDowngrade bool) setupHost {
 	if rolling {
 		op := upgradeOperations(host)
 		op.requestRolling = true
 		host.upgrade = &op
 	}
-	if pin != "" || fromSource || requestRelease || releaseVersion != "" || allowDowngrade {
+	if pin != "" {
 		if host.upgrade == nil {
 			host.upgrade = &upgradeHost{}
 		}
 		op := *host.upgrade
 		op.pin = pin
-		op.fromSource = fromSource
-		op.requestRelease = requestRelease
-		op.releaseVersion = releaseVersion
-		op.allowDowngrade = allowDowngrade
 		host.upgrade = &op
 	}
 	return host
@@ -647,11 +595,7 @@ func runUpgrade(ctx context.Context, host setupHost, yes bool, warnings io.Write
 		}
 	}()
 	// Refuse linked work folders, even links to another folder inside home.
-	checkPaths := []string{paths.data}
-	if upgradeUsesSource(operations) {
-		checkPaths = append(checkPaths, filepath.Join(paths.data, upgradeSourceName))
-	}
-	for _, path := range checkPaths {
+	for _, path := range []string{paths.data, filepath.Join(paths.data, upgradeSourceName)} {
 		if info, err := os.Lstat(path); err == nil && (!info.IsDir() || info.Mode()&os.ModeSymlink != 0) {
 			return upgradeReport{}, fmt.Errorf("upgrade source path %s must be a real folder", path)
 		} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -675,21 +619,12 @@ func runUpgrade(ctx context.Context, host setupHost, yes bool, warnings io.Write
 	}
 	preparation, cancelPreparation := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancelPreparation()
-	var commit string
-	var releaseMeta releaseReceiptMeta
-	if upgradeUsesSource(operations) {
-		commit, err = fetchUpgradeSource(preparation, operations, paths, source, loginPATH, warnings)
-		if err != nil {
-			return upgradeReport{}, fmt.Errorf("upgrade fetch failed; %s: %w", upgradeStackUnchanged, err)
-		}
-		if err := operations.build(preparation, source, destination, commit, loginPATH); err != nil {
-			return upgradeReport{}, fmt.Errorf("upgrade build failed; %s: %w", upgradeStackUnchanged, err)
-		}
-	} else {
-		commit, releaseMeta, err = prepareReleaseUpgrade(preparation, host, operations, paths, stage, source, destination, setupBinaries, warnings)
-		if err != nil {
-			return upgradeReport{}, fmt.Errorf("upgrade release verification failed; %s: %w", upgradeStackUnchanged, err)
-		}
+	commit, err := fetchUpgradeSource(preparation, operations, paths, source, loginPATH, warnings)
+	if err != nil {
+		return upgradeReport{}, fmt.Errorf("upgrade fetch failed; %s: %w", upgradeStackUnchanged, err)
+	}
+	if err := operations.build(preparation, source, destination, commit, loginPATH); err != nil {
+		return upgradeReport{}, fmt.Errorf("upgrade build failed; %s: %w", upgradeStackUnchanged, err)
 	}
 	for _, name := range setupBinaries {
 		if _, err := executableDigest(filepath.Join(destination, name)); err != nil {
@@ -754,18 +689,7 @@ func runUpgrade(ctx context.Context, host setupHost, yes bool, warnings io.Write
 			cancelControls()
 		}
 	}()
-	request := setupRequest{
-		from:             destination,
-		installedVersion: commit,
-		installSource:    releaseMeta.InstallSource,
-		releaseCommit:    releaseMeta.ReleaseCommit,
-		manifestSHA256:   releaseMeta.ManifestSHA256,
-		signingKeyID:     releaseMeta.SigningKeyID,
-		skillSource:      skillRoot.FS(),
-		deferNodeBinary:  true,
-		deferSkills:      true,
-		lockHeld:         true,
-	}
+	request := setupRequest{from: destination, installedVersion: commit, skillSource: skillRoot.FS(), deferNodeBinary: true, deferSkills: true, lockHeld: true}
 	if rolling != nil || enrollGeneration {
 		request.rollingCompletion = func(files []setupFile) error {
 			var target *upgradeRollingReceipt
@@ -1023,7 +947,7 @@ func runUpgrade(ctx context.Context, host setupHost, yes bool, warnings io.Write
 	}
 	recovery, cancelRecovery := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(setupNodeAgentExitTimeout+90)*time.Second)
 	defer cancelRecovery()
-	recoveryErr := recoverUpgrade(recovery, host, paths, live, before, saved, nodeStageBegan, written, upgradeUsesSource(operations), commit)
+	recoveryErr := recoverUpgrade(recovery, host, paths, live, before, saved, nodeStageBegan, written)
 	return report, fmt.Errorf("upgrade activation failed: %w; %v", err, recoveryErr)
 }
 
@@ -1378,7 +1302,7 @@ func saveUpgradeInstall(paths setupPaths, skillSource fs.FS) ([]setupFile, error
 	return saved, nil
 }
 
-func recoverUpgrade(ctx context.Context, host setupHost, paths setupPaths, live, before []string, saved []setupFile, nodeStageBegan bool, written map[string]string, usedSource bool, attemptedVersion string) error {
+func recoverUpgrade(ctx context.Context, host setupHost, paths setupPaths, live, before []string, saved []setupFile, nodeStageBegan bool, written map[string]string) error {
 	manager := launchagent.Manager{Run: host.launchctl, UID: host.uid, UnloadBound: time.Duration(setupNodeAgentExitTimeout+15) * time.Second}
 	// Quiesce database writers. Preserve the old node agent unless replacement began.
 	var stopErrors []error
@@ -1392,12 +1316,12 @@ func recoverUpgrade(ctx context.Context, host setupHost, paths setupPaths, live,
 		}
 	}
 	if len(stopErrors) != 0 {
-		return fmt.Errorf("could not stop the stack; rollback refused: %w; receipt refresh: %v; run the newly installed ~/.local/bin/wefty setup to bring the new version up", errors.Join(stopErrors...), refreshPartialUpgradeReceipt(paths, written, usedSource, attemptedVersion))
+		return fmt.Errorf("could not stop the stack; rollback refused: %w; receipt refresh: %v; run the newly installed ~/.local/bin/wefty setup to bring the new version up", errors.Join(stopErrors...), refreshPartialUpgradeReceipt(paths, written))
 	}
 	for index, path := range live {
 		after, err := upgradestate.Fingerprint(ctx, path)
 		if err != nil || after != before[index] {
-			receiptErr := refreshPartialUpgradeReceipt(paths, written, usedSource, attemptedVersion)
+			receiptErr := refreshPartialUpgradeReceipt(paths, written)
 			return fmt.Errorf("L1 and the run ledger stopped; live database format changed or could not be read; old binaries were not restored; databases were not restored (fingerprint error: %v; receipt: %v); run the newly installed ~/.local/bin/wefty setup to bring the new version up", err, receiptErr)
 		}
 	}
@@ -1434,7 +1358,7 @@ func recoverUpgrade(ctx context.Context, host setupHost, paths setupPaths, live,
 	return errors.New("schema fingerprints unchanged; old installation files restored and services reloaded; live databases preserved")
 }
 
-func refreshPartialUpgradeReceipt(paths setupPaths, written map[string]string, usedSource bool, attemptedVersion string) error {
+func refreshPartialUpgradeReceipt(paths setupPaths, written map[string]string) error {
 	root, err := os.OpenRoot(paths.home)
 	if err != nil {
 		return err
@@ -1448,14 +1372,8 @@ func refreshPartialUpgradeReceipt(paths setupPaths, written map[string]string, u
 	if err := json.Unmarshal(payload, &manifest); err != nil {
 		return err
 	}
-	// Refused rollback retains the newly written binaries without claiming a
-	// completed install, while preserving the highest SemVer anti-downgrade floor
-	// across the previous install and the retained candidate version.
-	manifest.AntiDowngradeFloor = maxSemVerTag(manifest.InstalledVersion, manifest.AntiDowngradeFloor, attemptedVersion)
 	manifest.InstalledVersion = ""
-	if usedSource {
-		manifest.UpgradeSource = true
-	}
+	manifest.UpgradeSource = true
 	if manifest.Files == nil {
 		manifest.Files = map[string]string{}
 	}

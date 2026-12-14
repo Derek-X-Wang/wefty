@@ -17,7 +17,6 @@ import (
 	"github.com/Derek-X-Wang/wefty/contract"
 	"github.com/Derek-X-Wang/wefty/internal/fabricconfig"
 	"github.com/Derek-X-Wang/wefty/internal/nodeload"
-	"github.com/Derek-X-Wang/wefty/internal/releaseverify"
 	"github.com/Derek-X-Wang/wefty/l1"
 )
 
@@ -147,14 +146,13 @@ type clusterStatus struct {
 	ApprovalWindows      []l1.SeatApprovalWindow `json:"approval_windows,omitempty"`
 	ApprovalWindowsError string                  `json:"approval_windows_error,omitempty"`
 	fleetView            bool
-	VersionWarnings      []statusReason     `json:"version_warnings,omitempty"`
-	UpgradeRecovery      string             `json:"upgrade_recovery,omitempty"`
-	Busy                 string             `json:"busy,omitempty"`
-	WaitingRuns          *int               `json:"waiting_runs,omitempty"`
-	LocalLoad            *localLoadStatus   `json:"local_load,omitempty"`
-	InstalledVersion     string             `json:"installed_version,omitempty"`
-	UpdateCheck          *updateCheckResult `json:"update_check,omitempty"`
-	Ready                bool               `json:"ready"`
+	VersionWarnings      []statusReason   `json:"version_warnings,omitempty"`
+	UpgradeRecovery      string           `json:"upgrade_recovery,omitempty"`
+	Busy                 string           `json:"busy,omitempty"`
+	WaitingRuns          *int             `json:"waiting_runs,omitempty"`
+	LocalLoad            *localLoadStatus `json:"local_load,omitempty"`
+	InstalledVersion     string           `json:"installed_version,omitempty"`
+	Ready                bool             `json:"ready"`
 	// Verdict is the one line a person reads: "ready", or "not ready: ..."
 	// naming what is missing rather than what was checked.
 	Verdict string `json:"verdict"`
@@ -199,36 +197,8 @@ func executeStatus(ctx context.Context, clients *apiClients, jsonOutput bool, ar
 	defer cancel()
 	status := collectStatus(bounded, clients)
 	status.InstalledVersion = installedStackVersion(clients.nodeConfigPath)
-	status.UpdateCheck = collectStatusUpdateCheck(bounded, clients, status.InstalledVersion)
 
 	return writeStatusResult(stdout, status, jsonOutput)
-}
-
-func collectStatusUpdateCheck(ctx context.Context, clients *apiClients, installedVersion string) *updateCheckResult {
-	configDir := statusUpdateConfigDir(clients.nodeConfigPath)
-	if clients.updateClient != nil {
-		res := checkUpdateAdvisory(ctx, configDir, clients.updateClient, installedVersion, time.Now().UTC(), updateCheckStatusLimit)
-		return &res
-	}
-	if updateCheckDisabled() {
-		if installedVersion == "" {
-			return nil
-		}
-		res := checkUpdateAdvisory(ctx, configDir, nil, installedVersion, time.Now().UTC(), updateCheckStatusLimit)
-		return &res
-	}
-	if cached, ok := readUpdateCheckCache(configDir); ok {
-		now := time.Now().UTC()
-		if age := now.Sub(cached.CheckedAt); age >= 0 && age < updateCheckCacheTTL && cached.CurrentVersion == resolveCurrentVersion(installedVersion) {
-			cached.Cached = true
-			return &cached
-		}
-	}
-	if !releaseverify.SignedReleasesActive() {
-		return nil
-	}
-	res := checkUpdateAdvisory(ctx, configDir, releaseverify.DefaultClient(), installedVersion, time.Now().UTC(), updateCheckStatusLimit)
-	return &res
 }
 
 func parseStatusBudget(args []string, jsonOutput bool, stderr io.Writer) (time.Duration, error) {
@@ -793,12 +763,6 @@ func writeStatus(writer io.Writer, status clusterStatus) error {
 	}
 	if status.InstalledVersion != "" {
 		if _, err := fmt.Fprintln(writer, "installed version:", status.InstalledVersion); err != nil {
-			return err
-		}
-	}
-	if status.UpdateCheck != nil && status.UpdateCheck.State == updateStateAvailable {
-		if _, err := fmt.Fprintf(writer, "update available: %s (installed %s; run `wefty upgrade --version %s`)\n",
-			status.UpdateCheck.LatestVersion, status.UpdateCheck.CurrentVersion, status.UpdateCheck.LatestVersion); err != nil {
 			return err
 		}
 	}

@@ -1,13 +1,19 @@
-# INACTIVE RELEASE WORKFLOW TEMPLATE (Gate 2 / Gate 3 blueprint).
+# INCOMPLETE, NON-RUNNABLE RELEASE WORKFLOW TEMPLATE (Gate 2 / Gate 3 blueprint).
 #
-# This file intentionally lives OUTSIDE `.github/workflows/` so GitHub Actions
-# cannot trigger or execute it in Gate 1. Activating it requires separate owner
-# approval in Gate 2 (after generating the real Ed25519 release + offline
-# recovery keys, configuring GitHub Environments `release-macos-signing` and
-# `release-publish` with required reviewer + `v*` tag policy, and enabling `v*`
-# tag protection / immutable release rules).
+# This file intentionally:
+# 1. Lives OUTSIDE `.github/workflows/` so GitHub Actions cannot trigger it.
+# 2. Fails closed in `verify-tag` (`INCOMPLETE_TEMPLATE_DO_NOT_ACTIVATE`) even
+#    if copied into `.github/workflows/` prematurely.
 #
-# When activated in Gate 2, copy to `.github/workflows/release.yml`.
+# Before activating in Gate 2 (after Stage 1B installer/CLI review + separate
+# owner approval):
+# - Generate the real Ed25519 release + offline recovery keys and embed the
+#   public keys in `internal/releaseverify/keys.go`.
+# - Configure GitHub Environments `release-macos-signing` and `release-publish`
+#   with required reviewer + `v*` tag deployment policy and immutable `v*` tag
+#   protection rules.
+# - Remove the `INCOMPLETE_TEMPLATE_DO_NOT_ACTIVATE` fail-closed guard step and
+#   wire any Stage 1B bootstrap asset only after Stage 1B is reviewed and merged.
 
 name: release
 
@@ -29,6 +35,10 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Refuse execution while template is incomplete (Gate 2 prerequisite)
+        run: |
+          echo "INCOMPLETE_TEMPLATE_DO_NOT_ACTIVATE: requires Stage 1B review and Gate 2 key/environment setup before activation" >&2
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
@@ -52,7 +62,7 @@ jobs:
           test -z "$(gofmt -l .)"
           bash scripts/check-fabric-boundary.sh
           go vet ./...
-          go test -count=1 ./internal/releaseverify/... ./internal/releasepkg/...
+          go test -count=1 ./internal/releaseverify/... ./internal/releasepkg/... ./scripts/release-tool/...
 
   build-linux:
     name: build-linux / ${{ matrix.arch }}
@@ -237,8 +247,7 @@ jobs:
             --private-key-file "$key_file" \
             --require-full-matrix \
             --apple-notarized-darwin \
-            --apple-team-id "$APPLE_TEAM_ID" \
-            --install-template install.sh
+            --apple-team-id "$APPLE_TEAM_ID"
           prerelease_flag=""
           if printf '%s\n' "$TAG" | grep -q '-'; then
             prerelease_flag="--prerelease"
@@ -262,5 +271,4 @@ jobs:
             "$out_dir"/*.tar.gz \
             "$out_dir/wefty-release-manifest.json" \
             "$out_dir/wefty-release-manifest.json.sig" \
-            "$out_dir/SHA256SUMS" \
-            "$out_dir/install.sh"
+            "$out_dir/SHA256SUMS"

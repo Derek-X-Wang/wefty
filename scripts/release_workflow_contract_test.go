@@ -40,7 +40,8 @@ func TestReleaseWorkflowValidateIsReadOnlyAndSecretless(t *testing.T) {
 	}
 	text := string(raw)
 
-	// Zero secrets, zero environments, zero release writes, zero privileged triggers.
+	// Zero secrets, zero environments, zero release writes, zero privileged triggers,
+	// and zero non-shipped shell installer hooks in Stage 1A.
 	for _, forbidden := range []string{
 		"secrets.",
 		"gh release",
@@ -53,9 +54,32 @@ func TestReleaseWorkflowValidateIsReadOnlyAndSecretless(t *testing.T) {
 		"release-macos-signing",
 		"APPLE_DEVELOPER_ID",
 		"RELEASE_SIGNING",
+		"install.sh",
+		"test-install-release.sh",
+		"--install-template",
 	} {
 		if strings.Contains(text, forbidden) {
 			t.Errorf("%s must not contain %q", path, forbidden)
+		}
+	}
+
+	// Stage 1A CI must build actual binaries across all four Unix targets and
+	// prove signature/hash/identity/role contents plus negative controls.
+	for _, required := range []string{
+		"linux/amd64",
+		"linux/arm64",
+		"darwin/arm64",
+		"darwin/amd64",
+		"build-target",
+		"verify-native",
+		"--require-full-matrix",
+		"--verify-all-targets",
+		"--verify-negative-controls",
+		"sha256sum -c SHA256SUMS",
+		"ssh-keygen -Y verify",
+	} {
+		if !strings.Contains(text, required) {
+			t.Errorf("%s must exercise %q", path, required)
 		}
 	}
 
@@ -149,6 +173,16 @@ func TestReleaseWorkflowInactiveTemplateContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	text := string(raw)
+	for _, forbidden := range []string{
+		"install.sh",
+		"--install-template",
+	} {
+		if strings.Contains(text, forbidden) {
+			t.Errorf("template must not reference deferred Stage 1B installer asset %q", forbidden)
+		}
+	}
+
 	var doc releaseWorkflowDoc
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
 		t.Fatal(err)
@@ -171,6 +205,15 @@ func TestReleaseWorkflowInactiveTemplateContract(t *testing.T) {
 		t.Fatalf("template push trigger must target tags only, got %#v", pushMap)
 	}
 
+	verifyJob, ok := doc.Jobs["verify-tag"]
+	if !ok || len(verifyJob.Steps) == 0 {
+		t.Fatalf("template verify-tag job missing")
+	}
+	firstRun := verifyJob.Steps[0].Run
+	if !strings.Contains(firstRun, "INCOMPLETE_TEMPLATE_DO_NOT_ACTIVATE") || !strings.Contains(firstRun, "exit 1") {
+		t.Errorf("template verify-tag first step must fail closed with INCOMPLETE_TEMPLATE_DO_NOT_ACTIVATE guard, got %q", firstRun)
+	}
+
 	macJob, ok := doc.Jobs["build-macos"]
 	if !ok || macJob.Environment != "release-macos-signing" {
 		t.Errorf("build-macos must use environment release-macos-signing")
@@ -182,7 +225,7 @@ func TestReleaseWorkflowInactiveTemplateContract(t *testing.T) {
 	if pubJob.Permissions["contents"] != "write" {
 		t.Errorf("sign-and-draft-release must scope contents: write")
 	}
-	if !strings.Contains(string(raw), "--draft") {
+	if !strings.Contains(text, "--draft") {
 		t.Errorf("template must create DRAFT releases only (--draft)")
 	}
 
