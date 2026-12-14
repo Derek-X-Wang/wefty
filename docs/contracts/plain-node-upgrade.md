@@ -11,16 +11,20 @@ pre-history restore without continuing into the fleet. Successful plain
 restoration deletes the conversion record and reopens plain maintenance. Its
 old drain receipt must never be replayed against fleet authority.
 
-`wefty upgrade [--version TAG [--allow-downgrade] | --check | --commit SHA | --from-source] [--yes] [--drain-timeout DURATION]` upgrades the per-user plain-process installation made
-by `wefty setup`. By default (and with `--version TAG`), upgrade downloads and
-cryptographically verifies a signed GitHub Release per
+`wefty upgrade [--release | --version TAG [--allow-downgrade] | --check | --commit SHA | --from-source] [--yes] [--drain-timeout DURATION]` upgrades the per-user plain-process installation made
+by `wefty setup`. With `--release` or `--version TAG` (and by default once
+production release signing keys are active in `internal/releaseverify.TrustedKeys`),
+upgrade downloads and cryptographically verifies a signed GitHub Release per
 [release verification](release-verification.md) without needing local `go` or
 `git`, refusing downgrades unless `--version TAG --allow-downgrade` is passed,
-and never implicitly falling back to source builds on verification failure.
-`--check` runs a live advisory check against the latest signed release without
-downloading tarballs or mutating the host. `--from-source` builds the latest
-`main` commit from `https://github.com/Derek-X-Wang/wefty.git`, and `--commit
-SHA` pins an exact commit on `main`; both remain explicit developer routes.
+and never switching to source builds after a signed-mode failure. While signed
+rollout is inactive (empty `TrustedKeys` in Gate 1), bare `wefty upgrade`
+upfront retains the existing source-upgrade path from `main` while `--release`
+and `--version TAG` fail closed. `--check` runs a live advisory check against
+the latest signed release without downloading tarballs or mutating the host.
+`--from-source` builds the latest `main` commit from
+`https://github.com/Derek-X-Wang/wefty.git`, and `--commit SHA` pins an exact
+commit on `main`; both remain explicit developer routes. `--release`,
 `--version`, `--check`, `--commit`, and `--from-source` are mutually exclusive
 (exit 2). Upgrade refuses root, other platforms, OCI installations, missing
 installation files, mismatched node identities and redirected source folders.

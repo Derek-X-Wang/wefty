@@ -3,6 +3,7 @@ package releaseverify
 import (
 	"archive/tar"
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -60,6 +61,24 @@ var allowedArchiveDirs = map[string]bool{
 	"bin":          true,
 	"skills":       true,
 	"skills/wefty": true,
+}
+
+// AllowedArchiveFile reports whether canonical relative path p is permitted in
+// a Wefty release archive.
+func AllowedArchiveFile(p string) bool {
+	return allowedArchiveFiles[p]
+}
+
+// AllowedArchiveDir reports whether canonical relative directory path p is
+// permitted in a Wefty release archive.
+func AllowedArchiveDir(p string) bool {
+	return allowedArchiveDirs[p]
+}
+
+// ValidateArchiveEntryPath validates and normalizes a tar header path, refusing
+// absolute paths, traversals, backslashes, NUL bytes, and non-canonical forms.
+func ValidateArchiveEntryPath(raw string, isDir bool) (string, error) {
+	return validateArchiveEntryPath(raw, isDir)
 }
 
 // Client downloads and cryptographically verifies Wefty GitHub Releases.
@@ -658,6 +677,21 @@ func writeAndVerifyStagedFile(root *os.Root, relPath string, r io.Reader, mode o
 // VerifyExecutablePlatform inspects the binary header (Mach-O on darwin, ELF on
 // linux) and verifies it matches goos/goarch before executing the binary.
 func VerifyExecutablePlatform(binPath, goos, goarch string) error {
+	f, err := os.Open(binPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return verifyExecutablePlatformReaderAt(f, goos, goarch)
+}
+
+// VerifyExecutablePlatformBytes inspects in-memory executable bytes for the
+// expected Mach-O (darwin) or ELF (linux) header matching goos/goarch.
+func VerifyExecutablePlatformBytes(data []byte, goos, goarch string) error {
+	return verifyExecutablePlatformReaderAt(bytes.NewReader(data), goos, goarch)
+}
+
+func verifyExecutablePlatformReaderAt(r io.ReaderAt, goos, goarch string) error {
 	switch goos {
 	case "darwin":
 		var wantCPU macho.Cpu
@@ -669,14 +703,14 @@ func VerifyExecutablePlatform(binPath, goos, goarch string) error {
 		default:
 			return fmt.Errorf("unsupported darwin arch %q", goarch)
 		}
-		if f, err := macho.Open(binPath); err == nil {
+		if f, err := macho.NewFile(r); err == nil {
 			defer f.Close()
 			if f.Cpu != wantCPU {
 				return fmt.Errorf("Mach-O CPU %v does not match host %s/%s", f.Cpu, goos, goarch)
 			}
 			return nil
 		}
-		if fat, err := macho.OpenFat(binPath); err == nil {
+		if fat, err := macho.NewFatFile(r); err == nil {
 			defer fat.Close()
 			for _, arch := range fat.Arches {
 				if arch.Cpu == wantCPU {
@@ -696,7 +730,7 @@ func VerifyExecutablePlatform(binPath, goos, goarch string) error {
 		default:
 			return fmt.Errorf("unsupported linux arch %q", goarch)
 		}
-		f, err := elf.Open(binPath)
+		f, err := elf.NewFile(r)
 		if err != nil {
 			return fmt.Errorf("file is not a valid ELF executable for %s/%s: %w", goos, goarch, err)
 		}

@@ -80,9 +80,8 @@ func newUpgradeFixture(t *testing.T) *upgradeFixture {
 	}
 	f.commit = strings.TrimSpace(string(output))
 	f.operations = &upgradeHost{
-		fromSource: true,
-		remote:     remote,
-		now:        func() time.Time { return f.now },
+		remote: remote,
+		now:    func() time.Time { return f.now },
 		wait: func(ctx context.Context, d time.Duration) error {
 			if ctx.Err() != nil {
 				return ctx.Err()

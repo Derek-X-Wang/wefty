@@ -278,7 +278,7 @@ func runPlainDoctor(ctx context.Context, host setupHost, options globalOptions) 
 		}
 		add("skill:"+name, severity, detail, "run `wefty setup` from the installed version to refresh the skill copies")
 	}
-	if host.updateClient != nil || len(releaseverify.TrustedKeys) > 0 {
+	if host.updateClient != nil || releaseverify.SignedReleasesActive() {
 		client := host.updateClient
 		if client == nil {
 			client = releaseverify.DefaultClient()

@@ -49,13 +49,17 @@ needs.
 
 - Signed release verification, packaging, `install.sh`, and advisory update
   checks (`#1726`) are implemented in source (`docs/contracts/release-verification.md`),
-  while production signing keys and the first real GitHub Release wait for
-  owner Gate 2–4 authorization. Until the first signed release is published,
-  use the explicit developer routes `wefty upgrade --from-source` or
-  `wefty upgrade --commit <SHA>` (which need layer 2). Once signed releases
-  are published, default `wefty upgrade` and `wefty upgrade --version <tag>`
-  require neither `go` nor `git`. An older Go can download the needed version
-  itself for source builds when `GOTOOLCHAIN` allows it (`auto` is the default).
+  while production signing keys, the first real GitHub Release, and flipping
+  default rollout activation (`DefaultToSignedReleases`) wait for separate
+  owner authorization (Gates 2–4). While signed rollout is inactive, bare
+  `wefty upgrade` retains the existing source build from `main` (needing
+  layer 2), and explicit `--release` / `--version <tag>` enter signed mode and
+  fail closed without falling back to source. Once a verified signed release
+  exists and default rollout is explicitly activated, bare `wefty upgrade`,
+  `--release`, and `--version <tag>` default to signed releases (needing
+  neither `go` nor `git`), while `--from-source` and `--commit <SHA>` stay
+  explicit developer routes. An older Go can download the needed version itself
+  for source builds when `GOTOOLCHAIN` allows it (`auto` is the default).
 - Doctor and upgrade look for tools on the node agent's recorded login-shell
   `PATH`. After you install a tool, run `wefty setup` again.
 - Wefty checks these host settings but never changes them. On the fleet

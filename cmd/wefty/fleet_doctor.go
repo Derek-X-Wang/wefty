@@ -609,15 +609,31 @@ func doctorLinuxLingering(ctx context.Context, host setupHost, add func(string, 
 }
 
 func appendDoctorUpdateCheck(ctx context.Context, host setupHost, paths setupPaths, report *plainDoctorReport, add func(string, string, string, string)) {
-	client := host.updateClient
-	if client == nil {
-		client = releaseverify.DefaultClient()
+	current := installedStackVersion(paths.nodeConfig)
+	var res updateCheckResult
+	switch {
+	case host.updateClient != nil:
+		res = checkUpdateAdvisory(ctx, paths.config, host.updateClient, current, time.Now().UTC(), updateCheckStatusLimit)
+	case updateCheckDisabled():
+		res = checkUpdateAdvisory(ctx, paths.config, nil, current, time.Now().UTC(), updateCheckStatusLimit)
+	case !releaseverify.SignedReleasesActive():
+		reason := "rollout_inactive"
+		if len(releaseverify.TrustedKeys) == 0 {
+			reason = "no_trusted_keys"
+		}
+		res = updateCheckResult{
+			CheckedAt:      time.Now().UTC(),
+			State:          updateStateUnverified,
+			CurrentVersion: resolveCurrentVersion(current),
+			Reason:         reason,
+		}
+	default:
+		client := releaseverify.DefaultClient()
 		if host.goos != "" {
 			client.GOOS = host.goos
 		}
+		res = checkUpdateAdvisory(ctx, paths.config, client, current, time.Now().UTC(), updateCheckStatusLimit)
 	}
-	current := installedStackVersion(paths.nodeConfig)
-	res := checkUpdateAdvisory(ctx, paths.config, client, current, time.Now().UTC(), updateCheckStatusLimit)
 	report.UpdateCheck = &res
 	switch res.State {
 	case updateStateAvailable:
@@ -627,6 +643,9 @@ func appendDoctorUpdateCheck(ctx context.Context, host setupHost, paths setupPat
 	case updateStateUpToDate:
 		add("wefty-update", "ok",
 			fmt.Sprintf("installed version %s is up to date (verified %s)", res.CurrentVersion, res.LatestVersion), "")
+	case updateStateAheadOfLatest:
+		add("wefty-update", "ok",
+			fmt.Sprintf("Informational: installed version %s is newer than latest verified stable release %s", res.CurrentVersion, res.LatestVersion), "")
 	case updateStateNonReleaseBuild:
 		add("wefty-update", "ok",
 			fmt.Sprintf("Informational: running non-release build (%s); latest verified release is %s", res.CurrentVersion, res.LatestVersion), "")

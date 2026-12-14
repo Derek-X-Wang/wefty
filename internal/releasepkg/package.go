@@ -298,6 +298,25 @@ func AssembleRelease(opts AssembleOptions) (AssembleResult, error) {
 	var skillDigest *releaseverify.FileDigest
 	sumEntries := map[string]string{}
 
+	expectedArchives := map[string]bool{}
+	for _, platform := range releaseverify.SupportedPlatforms {
+		goos, goarch, _ := strings.Cut(platform, "/")
+		expectedArchives[releaseverify.ArchiveName(opts.Tag, goos, goarch)] = true
+	}
+	dirEntries, err := os.ReadDir(opts.ArchivesDir)
+	if err != nil {
+		return AssembleResult{}, fmt.Errorf("read archives directory: %w", err)
+	}
+	for _, entry := range dirEntries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".tar.gz") {
+			continue
+		}
+		if !expectedArchives[name] {
+			return AssembleResult{}, fmt.Errorf("unexpected or mislabeled archive %q in archives directory for tag %s", name, opts.Tag)
+		}
+	}
+
 	for _, platform := range releaseverify.SupportedPlatforms {
 		goos, goarch, _ := strings.Cut(platform, "/")
 		archiveName := releaseverify.ArchiveName(opts.Tag, goos, goarch)
@@ -312,7 +331,7 @@ func AssembleRelease(opts AssembleOptions) (AssembleResult, error) {
 		if err != nil {
 			return AssembleResult{}, err
 		}
-		inspectedBins, inspectedSkill, err := inspectArchiveDigests(archiveBytes)
+		inspectedBins, inspectedSkill, err := inspectArchiveDigests(archiveBytes, goos, goarch)
 		if err != nil {
 			return AssembleResult{}, fmt.Errorf("inspect %s: %w", archiveName, err)
 		}
@@ -337,6 +356,12 @@ func AssembleRelease(opts AssembleOptions) (AssembleResult, error) {
 		notarized := opts.AppleNotarized != nil && opts.AppleNotarized[platform]
 		teamID := ""
 		if notarized {
+			if goos != "darwin" {
+				return AssembleResult{}, fmt.Errorf("apple_notarized is only valid for darwin targets, not %s", platform)
+			}
+			if strings.TrimSpace(opts.AppleTeamID) == "" {
+				return AssembleResult{}, errors.New("apple_notarized darwin target requires non-empty apple_team_id")
+			}
 			teamID = opts.AppleTeamID
 		}
 		targets[platform] = releaseverify.TargetAsset{
@@ -508,7 +533,12 @@ func ReadGoModVersion(repoRoot string) (string, error) {
 	return "", errors.New("go.mod does not declare a go version")
 }
 
-func inspectArchiveDigests(archiveBytes []byte) (map[string]releaseverify.FileDigest, releaseverify.FileDigest, error) {
+const (
+	maxAssembleFileBytes  = 256 << 20 // 256 MiB per entry
+	maxAssembleTotalBytes = 512 << 20 // 512 MiB total decompressed
+)
+
+func inspectArchiveDigests(archiveBytes []byte, goos, goarch string) (map[string]releaseverify.FileDigest, releaseverify.FileDigest, error) {
 	gz, err := gzip.NewReader(bytes.NewReader(archiveBytes))
 	if err != nil {
 		return nil, releaseverify.FileDigest{}, err
@@ -517,8 +547,10 @@ func inspectArchiveDigests(archiveBytes []byte) (map[string]releaseverify.FileDi
 
 	tr := tar.NewReader(gz)
 	bins := map[string]releaseverify.FileDigest{}
+	seen := map[string]bool{}
 	var skill releaseverify.FileDigest
 	hasSkill := false
+	var totalBytes int64
 
 	for {
 		hdr, err := tr.Next()
@@ -531,26 +563,60 @@ func inspectArchiveDigests(archiveBytes []byte) (map[string]releaseverify.FileDi
 		if hdr.Typeflag == tar.TypeXGlobalHeader || hdr.Typeflag == tar.TypeXHeader {
 			continue
 		}
-		if hdr.Typeflag != tar.TypeReg {
-			return nil, releaseverify.FileDigest{}, fmt.Errorf("unexpected non-regular tar entry %q", hdr.Name)
-		}
-		data, err := io.ReadAll(tr)
+		cleanName, err := releaseverify.ValidateArchiveEntryPath(hdr.Name, hdr.Typeflag == tar.TypeDir)
 		if err != nil {
 			return nil, releaseverify.FileDigest{}, err
 		}
+		if seen[cleanName] {
+			return nil, releaseverify.FileDigest{}, fmt.Errorf("duplicate tar entry %q", cleanName)
+		}
+		seen[cleanName] = true
+
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if !releaseverify.AllowedArchiveDir(cleanName) {
+				return nil, releaseverify.FileDigest{}, fmt.Errorf("unexpected directory entry %q", cleanName)
+			}
+			continue
+		case tar.TypeReg:
+			if !releaseverify.AllowedArchiveFile(cleanName) {
+				return nil, releaseverify.FileDigest{}, fmt.Errorf("unexpected tar entry %q", cleanName)
+			}
+		default:
+			return nil, releaseverify.FileDigest{}, fmt.Errorf("unexpected non-regular tar entry %q (type %q)", cleanName, string(hdr.Typeflag))
+		}
+
+		if hdr.Size < 0 || hdr.Size > maxAssembleFileBytes {
+			return nil, releaseverify.FileDigest{}, fmt.Errorf("tar entry %q size %d exceeds limit", cleanName, hdr.Size)
+		}
+		totalBytes += hdr.Size
+		if totalBytes > maxAssembleTotalBytes {
+			return nil, releaseverify.FileDigest{}, fmt.Errorf("archive decompressed size exceeds limit (%d bytes)", maxAssembleTotalBytes)
+		}
+
+		data, err := io.ReadAll(io.LimitReader(tr, maxAssembleFileBytes+1))
+		if err != nil {
+			return nil, releaseverify.FileDigest{}, err
+		}
+		if int64(len(data)) > maxAssembleFileBytes {
+			return nil, releaseverify.FileDigest{}, fmt.Errorf("tar entry %q exceeded read cap", cleanName)
+		}
 		switch {
-		case strings.HasPrefix(hdr.Name, "bin/"):
-			name := strings.TrimPrefix(hdr.Name, "bin/")
+		case strings.HasPrefix(cleanName, "bin/"):
+			name := strings.TrimPrefix(cleanName, "bin/")
 			if !slices.Contains(releaseverify.AllReleaseBinaries, name) {
-				return nil, releaseverify.FileDigest{}, fmt.Errorf("unexpected binary entry %q", hdr.Name)
+				return nil, releaseverify.FileDigest{}, fmt.Errorf("unexpected binary entry %q", cleanName)
+			}
+			if err := releaseverify.VerifyExecutablePlatformBytes(data, goos, goarch); err != nil {
+				return nil, releaseverify.FileDigest{}, fmt.Errorf("mislabeled binary %s for %s/%s: %w", name, goos, goarch, err)
 			}
 			bins[name] = digestOf(data)
-		case hdr.Name == releaseverify.SkillArchivePath:
+		case cleanName == releaseverify.SkillArchivePath:
 			skill = digestOf(data)
 			hasSkill = true
-		case hdr.Name == "LICENSE" || hdr.Name == "README.md":
+		case cleanName == "LICENSE" || cleanName == "README.md":
 		default:
-			return nil, releaseverify.FileDigest{}, fmt.Errorf("unexpected tar entry %q", hdr.Name)
+			return nil, releaseverify.FileDigest{}, fmt.Errorf("unexpected tar entry %q", cleanName)
 		}
 	}
 	if !hasSkill {

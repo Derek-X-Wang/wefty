@@ -1,12 +1,14 @@
 # Fleet upgrade
 
-`wefty upgrade [--version TAG [--allow-downgrade] | --check | --commit SHA | --from-source] [--yes] [--drain-timeout DURATION]` upgrades one recorded
+`wefty upgrade [--release | --version TAG [--allow-downgrade] | --check | --commit SHA | --from-source] [--yes] [--drain-timeout DURATION]` upgrades one recorded
 Mac or Linux fleet installation. Run it separately on each machine, control plane first, in the
 same sitting. There is no mixed-version compatibility promise. Pass the same
 `--version TAG` on every machine to install one signed release (or `--commit SHA`
-/ `--from-source` for explicit developer source builds); release verification,
-role-selective extraction (`join` extracts only `wefty` and `wefty-agent`),
-anti-rollback, and advisory `--check` rules are specified in
+/ `--from-source` for explicit developer source builds); while signed rollout
+is inactive (Gate 1, empty `TrustedKeys`), bare `wefty upgrade` retains the
+existing source path upfront while `--release` and `--version TAG` fail closed.
+Release verification, role-selective extraction (`join` extracts only `wefty`
+and `wefty-agent`), anti-rollback, and advisory `--check` rules are specified in
 [release verification](release-verification.md), and `--commit` validation and
 `upgrade_commit_not_on_main` refusal are those of
 [plain upgrade](plain-node-upgrade.md). Legacy plain

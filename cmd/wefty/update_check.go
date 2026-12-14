@@ -25,6 +25,7 @@ const (
 const (
 	updateStateAvailable       = "update_available"
 	updateStateUpToDate        = "up_to_date"
+	updateStateAheadOfLatest   = "ahead_of_latest"
 	updateStateNonReleaseBuild = "non_release_build"
 	updateStateUnverified      = "unverified"
 	updateStateDisabled        = "disabled"
@@ -92,10 +93,13 @@ func performLiveUpdateCheck(ctx context.Context, client *releaseverify.Client, c
 		res.State = updateStateNonReleaseBuild
 		return res
 	}
-	if cmp > 0 {
+	switch {
+	case cmp > 0:
 		res.State = updateStateAvailable
-	} else {
+	case cmp == 0:
 		res.State = updateStateUpToDate
+	default:
+		res.State = updateStateAheadOfLatest
 	}
 	return res
 }
@@ -154,9 +158,9 @@ func readUpdateCheckCache(configDir string) (updateCheckResult, bool) {
 	if cached.CheckedAt.IsZero() || cached.State == "" {
 		return updateCheckResult{}, false
 	}
-	// Never trust a cached "up_to_date" or "update_available" entry that lacks
-	// verified manifest provenance.
-	if (cached.State == updateStateUpToDate || cached.State == updateStateAvailable) &&
+	// Never trust a cached "up_to_date", "ahead_of_latest", or "update_available"
+	// entry that lacks verified manifest provenance.
+	if (cached.State == updateStateUpToDate || cached.State == updateStateAheadOfLatest || cached.State == updateStateAvailable) &&
 		(cached.LatestVersion == "" || cached.ManifestSHA256 == "" || cached.KeyID == "") {
 		return updateCheckResult{}, false
 	}

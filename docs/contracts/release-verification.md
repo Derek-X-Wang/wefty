@@ -89,11 +89,28 @@ separates three distinct guarantees:
 Every verification failure occurs inside a private temporary staging directory
 (`0700`) before admission drain or installed-file writes:
 
-- Tarballs are size- and SHA-256-verified before decompression.
-- Confined extraction (`os.OpenRoot` in Go; pre-extract listing audit in
-  `install.sh`) rejects symlinks, hardlinks, device nodes, FIFOs, `..`
-  traversals, absolute paths, backslashes, duplicate entries, decompression
-  bombs, and any path outside the fixed allowlist.
+- Tarballs are downloaded with hard byte caps (independent of `Content-Length`)
+  and per-hop HTTPS redirect host validation (both Go and `install.sh` validate
+  every redirect hop against the same host allowlist; `install.sh` never uses
+  uncontrolled `curl --location`).
+- Tarballs are size- and SHA-256-verified before decompression, and
+  decompression is hard-capped at 512 MiB (256 MiB per file) in both Go and
+  `install.sh`.
+- Confined extraction (`os.OpenRoot` in Go; pre-extract listing audit + role-
+  selective `tar -xf` in `install.sh`) rejects symlinks, hardlinks, device
+  nodes, FIFOs, `..` traversals, absolute paths, backslashes, duplicate entries,
+  decompression bombs, and any path outside the fixed allowlist.
+- Fleet signed-release verification runs BEFORE retiring a completed plain
+  conversion record so verification failure leaves conversion records untouched.
+- If a later activation failure refuses rollback (retaining newly written
+  binaries on disk), `setup-files.json` clears `installed_version` without
+  claiming a completed install while preserving `anti_downgrade_floor` at the
+  highest verified SemVer version so subsequent upgrades still refuse silent
+  downgrades unless `--allow-downgrade` is passed.
+- In `install.sh`, existing `$WEFTY_INSTALL_DIR/wefty --version` is checked for
+  SemVer anti-downgrade (requiring `--allow-downgrade` to install an older
+  version), and installation uses two-phase staging + backup + automatic
+  rollback if a later binary replacement fails.
 - Stale `.upgrade-*` staging directories left by an interrupted download or
   extraction are removed under setup's exclusive installation lock before the
   next upgrade begins.
@@ -128,12 +145,32 @@ implicit source fallback. The documented fail-closed compatibility path is:
   then remove old key in the next release).
 - An offline `recovery` key is reserved for emergency revocation of a
   compromised CI signing key without manual reinstalls.
-- **Gate 1 state:** `TrustedKeys` in `internal/releaseverify/keys.go` and the
+- **Decoupled inactive rollout state (`DefaultToSignedReleases` vs
+  `TrustedKeys`):** `TrustedKeys` in `internal/releaseverify/keys.go` and the
   `allowed_signers` block in `install.sh` are intentionally empty until Gate 2
-  key setup. Both fail closed (`no trusted release signing keys are configured`)
-  in production mode. Isolated tests and `.github/workflows/release-validate.yml`
-  exercise the full flow with ephemeral keys generated in temporary directories
-  and `test_only: true` manifests, which production verifiers always reject.
+  key setup, AND default activation is separately gated by
+  `releaseverify.DefaultToSignedReleases` (`false` in Gate 1 and Gate 2 until
+  separately approved after a real stable release is verified in Gate 3/4).
+  `SignedReleasesActive()` is true only when BOTH `DefaultToSignedReleases` is
+  true AND `len(TrustedKeys) > 0`. While inactive:
+  - Bare `wefty upgrade` (plain and fleet, including `--yes`) selects the
+    existing source-upgrade path upfront so existing installations and default
+    upgrade instructions remain usable across Gate 1 merge and Gate 2 key
+    embedding, with zero GitHub Releases contact.
+  - Explicit signed-release invocations (`wefty upgrade --release`,
+    `wefty upgrade --version TAG`, and `install.sh`) always enter signed mode
+    and **fail closed**, never switching to source on error.
+  - `wefty status` and `wefty doctor` make zero automatic outbound GitHub
+    requests (`status` omits `update_check` and keeps exact normal output/exit;
+    `doctor` emits informational `unverified` with `healthy: true`).
+  - Once separately approved after a verified stable release exists
+    (`DefaultToSignedReleases = true` with embedded `TrustedKeys`), bare
+    `wefty upgrade` defaults to signed releases and fails closed on any
+    verification error (never falling back to source), while `--from-source`
+    and `--commit SHA` remain explicit developer routes.
+  - Isolated tests and `.github/workflows/release-validate.yml` exercise the
+    full flow with ephemeral keys generated in temporary directories and
+    `test_only: true` manifests, which production verifiers always reject.
 
 ## Advisory update checks (never auto-upgrades)
 
@@ -154,6 +191,9 @@ Update checks never download binary tarballs and never mutate the installation:
   report `state: "unverified"` with a concise `reason` — never `"up_to_date"`.
 - Non-release builds (`dev` or commit SHA) report `state: "non_release_build"`
   alongside the verified `latest_version`.
+- Installed SemVer versions newer than the latest verified stable release
+  report `state: "ahead_of_latest"` (distinct from `"up_to_date"` and without
+  offering a downgrade hint).
 
 ## Stage separation (Gate 1 vs Gates 2–4)
 

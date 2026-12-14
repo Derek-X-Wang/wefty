@@ -224,7 +224,7 @@ func collectStatusUpdateCheck(ctx context.Context, clients *apiClients, installe
 			return &cached
 		}
 	}
-	if len(releaseverify.TrustedKeys) == 0 {
+	if !releaseverify.SignedReleasesActive() {
 		return nil
 	}
 	res := checkUpdateAdvisory(ctx, configDir, releaseverify.DefaultClient(), installedVersion, time.Now().UTC(), updateCheckStatusLimit)

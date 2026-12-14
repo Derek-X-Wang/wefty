@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -20,7 +21,22 @@ type releaseReceiptMeta struct {
 }
 
 func upgradeUsesSource(op upgradeHost) bool {
-	return op.fromSource || op.pin != ""
+	if op.fromSource || op.pin != "" {
+		return true
+	}
+	// Explicit signed-release routes ALWAYS enter signed mode and fail closed;
+	// they never switch to source on error (including ErrNoTrustedKeys).
+	if op.requestRelease || op.releaseVersion != "" {
+		return false
+	}
+	// An injected test release client exercises signed mode directly.
+	if op.releaseClient != nil {
+		return false
+	}
+	// Bare `wefty upgrade` uses signed releases once Gate 2 activates compiled-in
+	// TrustedKeys. While signed rollout is inactive (Gate 1), bare `wefty upgrade`
+	// upfront retains the pre-PR source-upgrade path.
+	return !releaseverify.SignedReleasesActive()
 }
 
 func releaseClientForUpgrade(host setupHost, op upgradeHost) *releaseverify.Client {
@@ -46,7 +62,7 @@ func prepareReleaseUpgrade(ctx context.Context, host setupHost, op upgradeHost, 
 			return "", releaseReceiptMeta{}, err
 		}
 	}
-	currentVersion := installedStackVersion(paths.nodeConfig)
+	currentVersion := antiDowngradeVersion(paths.nodeConfig)
 	staged, err := client.DownloadAndStage(ctx, releaseverify.StageRequest{
 		Tag:              op.releaseVersion,
 		CurrentVersion:   currentVersion,
@@ -129,6 +145,9 @@ func writeUpdateCheckText(w io.Writer, res updateCheckResult) error {
 	case updateStateUpToDate:
 		_, err := fmt.Fprintf(w, "Up to date: %s (verified against %s by %s).\n", res.CurrentVersion, res.LatestVersion, res.KeyID)
 		return err
+	case updateStateAheadOfLatest:
+		_, err := fmt.Fprintf(w, "Installed version %s is newer than the latest verified stable release %s (verified by %s).\n", res.CurrentVersion, res.LatestVersion, res.KeyID)
+		return err
 	case updateStateNonReleaseBuild:
 		_, err := fmt.Fprintf(w, "Non-release build: %s (latest verified release: %s by %s).\nRun `wefty upgrade --version %s` to switch to a signed release.\n",
 			res.CurrentVersion, res.LatestVersion, res.KeyID, res.LatestVersion)
@@ -144,4 +163,56 @@ func writeUpdateCheckText(w io.Writer, res updateCheckResult) error {
 		_, err := fmt.Fprintf(w, "Update check unverified (%s); installed version: %s (never assumed up to date).\n", reason, res.CurrentVersion)
 		return err
 	}
+}
+
+// maxSemVerTag returns the highest valid release SemVer tag among candidates,
+// or "" if none is a valid SemVer release tag.
+func maxSemVerTag(candidates ...string) string {
+	best := ""
+	for _, c := range candidates {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
+		}
+		if _, _, err := releaseverify.ParseReleaseTag(c); err != nil {
+			continue
+		}
+		if best == "" {
+			best = c
+			continue
+		}
+		if cmp, err := releaseverify.CompareReleaseTags(c, best, false); err == nil && cmp > 0 {
+			best = c
+		}
+	}
+	return best
+}
+
+// antiDowngradeVersion returns the effective floor version for anti-downgrade
+// checks, preserving any recorded AntiDowngradeFloor even after a refused
+// rollback clears InstalledVersion.
+func antiDowngradeVersion(nodeConfigPath string) string {
+	if nodeConfigPath == "" {
+		nodeConfigPath = defaultNodeConfigPath()
+	}
+	if nodeConfigPath == "" {
+		return ""
+	}
+	path := filepath.Join(filepath.Dir(nodeConfigPath), setupManifestName)
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+		return ""
+	}
+	payload, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var manifest setupManifest
+	if json.Unmarshal(payload, &manifest) != nil || manifest.Version != 1 {
+		return ""
+	}
+	if floor := maxSemVerTag(manifest.InstalledVersion, manifest.AntiDowngradeFloor); floor != "" {
+		return floor
+	}
+	return manifest.InstalledVersion
 }

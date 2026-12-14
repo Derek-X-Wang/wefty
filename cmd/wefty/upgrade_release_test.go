@@ -416,6 +416,11 @@ func TestUpgradeReleaseFlagsUsageAndMutualExclusion(t *testing.T) {
 		{"--version=bad"},
 		{"--version="},
 		{"--allow-downgrade"},
+		{"--release", "--allow-downgrade"},
+		{"--release", "--version=v0.2.0"},
+		{"--release", "--commit=" + strings.Repeat("a", 40)},
+		{"--release", "--from-source"},
+		{"--release", "--check"},
 		{"--version=v0.2.0", "--commit=" + strings.Repeat("a", 40)},
 		{"--version=v0.2.0", "--from-source"},
 		{"--commit=" + strings.Repeat("a", 40), "--from-source"},
@@ -446,10 +451,242 @@ func TestUpgradeReleaseFlagsUsageAndMutualExclusion(t *testing.T) {
 	if err := run(t.Context(), []string{"upgrade", "--help"}, &out, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	for _, flagName := range []string{"-version", "-allow-downgrade", "-check", "-from-source", "-commit"} {
+	for _, flagName := range []string{"-release", "-version", "-allow-downgrade", "-check", "-from-source", "-commit"} {
 		if !strings.Contains(out.String(), flagName) {
 			t.Errorf("upgrade --help missing %s:\n%s", flagName, out.String())
 		}
+	}
+}
+
+func TestInactiveRolloutBareUpgradeRetainsSourcePath(t *testing.T) {
+	if releaseverify.SignedReleasesActive() {
+		t.Fatal("Gate 1 must have inactive signed rollout (empty TrustedKeys)")
+	}
+	t.Run("plain", func(t *testing.T) {
+		f := newUpgradeFixture(t)
+		f.operations.fromSource = false
+		f.operations.pin = ""
+		f.operations.requestRelease = false
+		f.operations.releaseVersion = ""
+		f.operations.releaseClient = nil
+		report, err := runUpgrade(t.Context(), f.host, true, io.Discard)
+		if err != nil {
+			t.Fatalf("bare plain upgrade failed in inactive rollout: %v", err)
+		}
+		if report.Version != f.commit || !slices.Contains(f.events, "build") {
+			t.Fatalf("bare plain upgrade did not retain source path: version=%q events=%v", report.Version, f.events)
+		}
+	})
+	t.Run("fleet_join", func(t *testing.T) {
+		f := newFleetUpgradeFixture(t, serviceplan.Join)
+		f.operations.fromSource = false
+		f.operations.pin = ""
+		f.operations.requestRelease = false
+		f.operations.releaseVersion = ""
+		f.operations.releaseClient = nil
+		report, err := runUpgrade(t.Context(), f.host, true, io.Discard)
+		if err != nil {
+			t.Fatalf("bare fleet join upgrade failed in inactive rollout: %v", err)
+		}
+		if report.Version != f.commit || !slices.Contains(f.events, "build") {
+			t.Fatalf("bare fleet join upgrade did not retain source path: version=%q events=%v", report.Version, f.events)
+		}
+	})
+}
+
+func TestInactiveRolloutExplicitReleaseFlagsFailClosedWithoutSourceFallback(t *testing.T) {
+	if releaseverify.SignedReleasesActive() {
+		t.Fatal("Gate 1 must have inactive signed rollout (empty TrustedKeys)")
+	}
+	for _, tc := range []struct {
+		name           string
+		requestRelease bool
+		releaseVersion string
+	}{
+		{"explicit_release_flag", true, ""},
+		{"explicit_version_flag", false, "v0.2.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newUpgradeFixture(t)
+			f.operations.fromSource = false
+			f.operations.pin = ""
+			f.operations.requestRelease = tc.requestRelease
+			f.operations.releaseVersion = tc.releaseVersion
+			f.operations.releaseClient = nil
+			f.operations.build = func(context.Context, string, string, string, string) error {
+				t.Fatal("explicit signed-release failure must NEVER fall back to source build")
+				return nil
+			}
+			before := installedUpgradeFiles(t, f)
+			_, err := runUpgrade(t.Context(), f.host, true, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), releaseverify.ErrNoTrustedKeys.Error()) || !strings.Contains(err.Error(), upgradeStackUnchanged) {
+				t.Fatalf("expected fail-closed ErrNoTrustedKeys + unchanged stack, got %v", err)
+			}
+			if !reflect.DeepEqual(before, installedUpgradeFiles(t, f)) || len(f.launchd.mutating()) != 0 {
+				t.Fatalf("explicit signed-release failure mutated installation or services")
+			}
+			assertNoUpgradeStage(t, f)
+		})
+	}
+}
+
+func TestDecoupledRolloutWithEmbeddedKeysStillDefaultsToSource(t *testing.T) {
+	rf := newReleaseFixtureServer(t)
+	prevKeys := releaseverify.TrustedKeys
+	prevDefault := releaseverify.DefaultToSignedReleases
+	releaseverify.TrustedKeys = []releaseverify.TrustedKey{rf.key}
+	releaseverify.DefaultToSignedReleases = false
+	t.Cleanup(func() {
+		releaseverify.TrustedKeys = prevKeys
+		releaseverify.DefaultToSignedReleases = prevDefault
+	})
+	if releaseverify.SignedReleasesActive() {
+		t.Fatal("SignedReleasesActive must stay false when DefaultToSignedReleases is false even with TrustedKeys populated")
+	}
+
+	// Bare upgrade (including --yes) still takes the source path upfront.
+	f := newUpgradeFixture(t)
+	f.operations.fromSource = false
+	f.operations.pin = ""
+	f.operations.requestRelease = false
+	f.operations.releaseVersion = ""
+	f.operations.releaseClient = nil
+	report, err := runUpgrade(t.Context(), f.host, true, io.Discard)
+	if err != nil {
+		t.Fatalf("bare upgrade with keys embedded but rollout inactive failed: %v", err)
+	}
+	if report.Version != f.commit || !slices.Contains(f.events, "build") {
+		t.Fatalf("expected source path while rollout inactive: version=%q events=%v", report.Version, f.events)
+	}
+
+	// Explicit --release enters signed mode and fails closed without falling back to source.
+	f2 := newUpgradeFixture(t)
+	f2.operations.fromSource = false
+	f2.operations.pin = ""
+	f2.operations.requestRelease = true
+	f2.operations.releaseClient = &releaseverify.Client{
+		Repo:              releaseverify.DefaultRepo,
+		APIBaseURL:        rf.server.URL,
+		DownloadBaseURL:   rf.server.URL + "/download",
+		Keys:              []releaseverify.TrustedKey{rf.key},
+		GOOS:              f2.host.goos,
+		GOARCH:            runtime.GOARCH,
+		AllowLoopbackHTTP: true,
+	}
+	f2.operations.build = func(context.Context, string, string, string, string) error {
+		t.Fatal("explicit --release failure must never fall back to source")
+		return nil
+	}
+	// rf.latestTag is empty (404): signed mode must fail closed.
+	if _, err := runUpgrade(t.Context(), f2.host, true, io.Discard); err == nil {
+		t.Fatal("expected explicit --release to fail closed when no release exists")
+	}
+}
+
+func TestFleetReleaseVerificationFailureDoesNotMutateConversionRecord(t *testing.T) {
+	f := newFleetUpgradeFixture(t, serviceplan.Join)
+	paths, _ := resolveSetupPaths(f.home)
+
+	// Plant a completed plain conversion record like TestFleetUpgradeRetiresOldCompletedConversion.
+	plain := newConversionFixture(t)
+	request := plain.request(t)
+	request.afterFleetStep = func(step string) error {
+		if step == "committed" {
+			return context.Canceled
+		}
+		return nil
+	}
+	_, _ = runSetup(t.Context(), plain.host, request)
+	oldPaths, _ := resolveSetupPaths(plain.home)
+	record, err := readPlainConversion(oldPaths)
+	if err != nil || record == nil {
+		t.Fatalf("read conversion record: %v", err)
+	}
+	record.NodeID = f.profile(t).Identities.Node
+	record.Profile.Identities.Node = record.NodeID
+	record.History.Directory = filepath.Join(paths.data, plainHistoryFolder, record.NodeID)
+	stage, _ := readFleetSetupRecord(paths)
+	record.JoinCode = stage.JoinCode
+	if err := os.MkdirAll(record.History.Directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(record.History.Directory, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(record.History.Directory, 0o700) })
+
+	receiptPath := filepath.Join(paths.config, setupManifestName)
+	payload, _ := os.ReadFile(receiptPath)
+	var receipt setupManifest
+	_ = json.Unmarshal(payload, &receipt)
+	receipt.History = &record.History
+	payload, _ = json.Marshal(receipt)
+	if err := os.WriteFile(receiptPath, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePlainConversion(paths, record); err != nil {
+		t.Fatal(err)
+	}
+	convPath := filepath.Join(paths.config, plainConversionName)
+	beforeConv, err := os.ReadFile(convPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Attempt explicit signed release upgrade with empty TrustedKeys (fails closed).
+	f.operations.requestRelease = true
+	f.operations.releaseClient = nil
+	if _, err := runUpgrade(t.Context(), f.host, true, io.Discard); err == nil {
+		t.Fatal("expected signed release failure")
+	}
+
+	// Conversion record must NOT have been retired or mutated!
+	afterConv, err := os.ReadFile(convPath)
+	if err != nil {
+		t.Fatalf("conversion record was mutated or removed on verification failure: %v", err)
+	}
+	if !bytes.Equal(beforeConv, afterConv) {
+		t.Fatal("conversion record bytes changed on verification failure")
+	}
+	if _, err := os.Stat(filepath.Join(record.History.Directory, "conversion-record.json")); !os.IsNotExist(err) {
+		t.Fatalf("history directory was unexpectedly mutated on verification failure: %v", err)
+	}
+}
+
+func TestRefusedRollbackPreservesAntiDowngradeFloor(t *testing.T) {
+	f := newUpgradeFixture(t)
+	paths, _ := resolveSetupPaths(f.home)
+	receiptPath := filepath.Join(paths.config, setupManifestName)
+	var m setupManifest
+	b, _ := os.ReadFile(receiptPath)
+	_ = json.Unmarshal(b, &m)
+	m.InstalledVersion = "v0.2.0"
+	b, _ = json.Marshal(m)
+	if err := os.WriteFile(receiptPath, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate refused rollback when activating v0.3.0 (new binaries retained, InstalledVersion cleared).
+	if err := refreshPartialUpgradeReceipt(paths, map[string]string{}, false, "v0.3.0"); err != nil {
+		t.Fatal(err)
+	}
+	receipt := readSetupReceipt(t, f.home)
+	if receipt.InstalledVersion != "" {
+		t.Fatalf("refused rollback receipt must not claim completed InstalledVersion, got %q", receipt.InstalledVersion)
+	}
+	if receipt.AntiDowngradeFloor != "v0.3.0" {
+		t.Fatalf("refused rollback AntiDowngradeFloor = %q, want v0.3.0", receipt.AntiDowngradeFloor)
+	}
+
+	// Attempting to install v0.2.0 without --allow-downgrade must still be refused!
+	rf := newReleaseFixtureServer(t)
+	rf.publishRelease(t, "v0.2.0", f.host.goos, runtime.GOARCH, "", "skill\n", nil)
+	f.operations.releaseVersion = "v0.2.0"
+	f.operations.allowDowngrade = false
+	f.operations.releaseClient = rf.clientFor(f.host.goos, runtime.GOARCH)
+	_, err := runUpgrade(t.Context(), f.host, true, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "refusing downgrade from installed v0.3.0 to v0.2.0") {
+		t.Fatalf("expected anti-downgrade refusal against preserved floor v0.3.0, got %v", err)
 	}
 }
 

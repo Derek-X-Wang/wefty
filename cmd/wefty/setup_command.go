@@ -793,15 +793,16 @@ func runSetup(ctx context.Context, host setupHost, request setupRequest) (setupR
 	}
 	previous := setupManifest{Version: 1, Files: map[string]string{}}
 	manifest := setupManifest{
-		Computer:         request.computer.recorded(),
-		Version:          1,
-		InstalledVersion: request.installedVersion,
-		InstallSource:    request.installSource,
-		ReleaseCommit:    request.releaseCommit,
-		ManifestSHA256:   request.manifestSHA256,
-		SigningKeyID:     request.signingKeyID,
-		UpgradeSource:    request.installedVersion != "" && request.installSource != "release",
-		Files:            map[string]string{},
+		Computer:           request.computer.recorded(),
+		Version:            1,
+		InstalledVersion:   request.installedVersion,
+		AntiDowngradeFloor: maxSemVerTag(request.installedVersion),
+		InstallSource:      request.installSource,
+		ReleaseCommit:      request.releaseCommit,
+		ManifestSHA256:     request.manifestSHA256,
+		SigningKeyID:       request.signingKeyID,
+		UpgradeSource:      request.installedVersion != "" && request.installSource != "release",
+		Files:              map[string]string{},
 	}
 	if host.proof {
 		manifest.ProofRoot = filepath.Join(paths.home, proofInstallRelative)
@@ -822,6 +823,7 @@ func runSetup(ctx context.Context, host setupHost, request setupRequest) (setupR
 				}
 				if unchanged {
 					manifest.InstalledVersion = previous.InstalledVersion
+					manifest.AntiDowngradeFloor = previous.AntiDowngradeFloor
 					manifest.InstallSource = previous.InstallSource
 					manifest.ReleaseCommit = previous.ReleaseCommit
 					manifest.ManifestSHA256 = previous.ManifestSHA256
