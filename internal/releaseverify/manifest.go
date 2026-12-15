@@ -267,8 +267,13 @@ type ManifestValidationOptions struct {
 	DownloadBaseURL string
 	RequireStable   bool
 	AllowTestOnly   bool
-	GOOS            string
-	GOARCH          string
+	// CurrentVersion and AntiDowngradeFloor, when valid release tags, enforce
+	// SemVer anti-rollback unless AllowDowngrade is explicitly true.
+	CurrentVersion     string
+	AntiDowngradeFloor string
+	AllowDowngrade     bool
+	GOOS               string
+	GOARCH             string
 }
 
 // ValidateManifestMetadata validates all manifest-level schema, identity,
@@ -295,7 +300,7 @@ func ValidateManifestMetadata(m Manifest, opts ManifestValidationOptions) error 
 	if m.Tag != opts.ExpectedTag || m.Version != opts.ExpectedTag {
 		return fmt.Errorf("%w: release manifest tag/version (%q/%q) does not match requested tag %q", ErrManifestInvalid, m.Tag, m.Version, opts.ExpectedTag)
 	}
-	_, expectedChannel, err := parseReleaseTag(m.Tag, opts.AllowTestOnly)
+	parsedVer, expectedChannel, err := parseReleaseTag(m.Tag, opts.AllowTestOnly)
 	if err != nil {
 		return err
 	}
@@ -310,6 +315,24 @@ func ValidateManifestMetadata(m Manifest, opts ManifestValidationOptions) error 
 	}
 	if !IsValidKeyID(m.KeyID) {
 		return fmt.Errorf("%w: release manifest key_id %q is invalid", ErrManifestInvalid, m.KeyID)
+	}
+	if !opts.AllowDowngrade {
+		if opts.CurrentVersion != "" {
+			if curVer, _, err := parseReleaseTag(opts.CurrentVersion, opts.AllowTestOnly); err == nil {
+				if CompareSemVer(parsedVer, curVer) < 0 {
+					return fmt.Errorf("%w: installed version %s is newer than %s", ErrDowngradeRefused, opts.CurrentVersion, m.Version)
+				}
+			}
+		}
+		if opts.AntiDowngradeFloor != "" {
+			floorVer, _, err := parseReleaseTag(opts.AntiDowngradeFloor, opts.AllowTestOnly)
+			if err != nil {
+				return fmt.Errorf("%w: invalid anti-downgrade floor %q: %v", ErrManifestInvalid, opts.AntiDowngradeFloor, err)
+			}
+			if CompareSemVer(parsedVer, floorVer) < 0 {
+				return fmt.Errorf("%w: anti-downgrade floor %s is newer than %s", ErrDowngradeRefused, opts.AntiDowngradeFloor, m.Version)
+			}
+		}
 	}
 	skillDigest, ok := m.Skills[SkillArchivePath]
 	if !ok {
