@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Derek-X-Wang/wefty/internal/releaseverify"
 	"gopkg.in/yaml.v3"
 )
 
@@ -285,8 +286,18 @@ func TestReleaseWorkflowInactiveTemplateContract(t *testing.T) {
 }
 
 func TestReleaseWorkflowNoRuntimeCmdDependency(t *testing.T) {
-	// Ensure no production cmd/ binary depends on internal/releaseverify or internal/releasepkg
-	// in the offline-only packaging & verification cut.
+	// Ensure no production cmd/ binary depends on internal/releasepkg (release
+	// packaging/signing) and default signed-release rollout remains inactive
+	// with empty production trust keys in this stage.
+	if releaseverify.DefaultToSignedReleases {
+		t.Errorf("DefaultToSignedReleases must remain false in pre-activation stage")
+	}
+	if len(releaseverify.TrustedKeys) != 0 {
+		t.Errorf("TrustedKeys must remain empty in secretless stage (got %d)", len(releaseverify.TrustedKeys))
+	}
+	if releaseverify.SignedReleasesActive() {
+		t.Errorf("SignedReleasesActive() must remain false in pre-activation stage")
+	}
 	cmd := exec.Command("go", "list", "-f", "{{.ImportPath}} {{join .Deps \" \"}}", "./cmd/...")
 	cmd.Dir = ".."
 	out, err := cmd.CombinedOutput()
@@ -294,8 +305,8 @@ func TestReleaseWorkflowNoRuntimeCmdDependency(t *testing.T) {
 		t.Fatalf("go list ./cmd/... failed: %v: %s", err, out)
 	}
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if strings.Contains(line, "/internal/releaseverify") || strings.Contains(line, "/internal/releasepkg") {
-			t.Errorf("production cmd package must not depend on release packages in offline-only cut: %s", line)
+		if strings.Contains(line, "/internal/releasepkg") {
+			t.Errorf("production cmd package must not depend on release packager/signer: %s", line)
 		}
 	}
 }
