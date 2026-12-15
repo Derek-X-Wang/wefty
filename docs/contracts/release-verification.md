@@ -180,30 +180,52 @@ separates three distinct guarantees:
     signature, invalid sibling target, out-of-range version, or empty keys —
     never `up_to_date`), `non_release_build`, `ahead_of_latest`, `up_to_date`,
     and `update_available`.
-- **Why CLI `cmd/wefty` wiring stops for the next PR (Slice 1B-2):**
-  - Existing `cmd/wefty` upgrade entry points (`runFleetUpgrade` in
-    `cmd/wefty/upgrade_fleet.go` and `runUpgrade` in
-    `cmd/wefty/upgrade_command.go`) currently execute
-    `retireCompletedPlainConversion`, `recoverUpgradeDrain`, and stale
-    `.upgrade-*` cleanup **before** candidate acquisition, so wiring signed
-    upgrades directly into them without transaction refactoring would allow
-    state/conversion mutation before verification completes.
-  - This PR therefore stops cleanly at the tested guarded staging and advisory
-    entry in `internal/releaseverify`, leaving `cmd/wefty` (`setup`, `upgrade`,
-    `status`, `doctor`) and `TestReleaseWorkflowNoRuntimeCmdDependency`
-    completely untouched. The next PR (Slice 1B-2) must:
-    1. Reorder `retireCompletedPlainConversion`, `recoverUpgradeDrain`, and
-       `.upgrade-*` cleanup so zero conversion/drain/filesystem state mutates
-       before `Client.DownloadAndStage` + `--version` + `--profile-preflight` +
-       `VACUUM INTO` / `--state-preflight` pass.
-    2. Persist `anti_downgrade_floor` in `setup-files.json` on refused
-       activation rollback while clearing `installed_version`.
-    3. Wire explicit opt-in `wefty upgrade --release` / `--version TAG` /
-       `--check` (preserving zero automatic network on normal commands while
-       `SignedReleasesActive()` is false).
+- **Read-only signed upgrade check & preparation (`wefty upgrade --check-release [--version TAG]` — Stage 1B-2):**
+  - Provides an explicit read-only verification and local preflight entry point
+    built on `internal/releaseverify.DefaultClient()` without exposing a signed
+    apply flag or modifying existing bare (`wefty upgrade`) / pinned
+    (`wefty upgrade --commit SHA`) source upgrades.
+  - Uses ephemeral owned scratch strictly outside `$HOME` and `paths.data`
+    (`os.MkdirTemp("", "wefty-.upgrade-check-*")`), removing it on both success
+    and failure. Never creates installation locks, never deletes old `.upgrade-*`
+    scratch, and never touches services, claims, live SQLite databases,
+    settings, `setup-files.json`, `upgrade-drain.json`, `upgrade-rolling.json`,
+    or `plain-conversion.json`.
+  - Reads `setup-files.json` fail-closed (regular file, `<= 1 MiB`, strict JSON
+    rejecting exact and case-folded duplicate keys and unknown fields,
+    `version == 1`, preserving valid legacy v1 receipts with omitted optional
+    fields), verifies signature/archive/role staging via `#1746`'s shared
+    verifier, verifies binary digests and `--version`, runs read-only
+    `--profile-preflight` (plain and fleet roles), runs `--state-preflight`
+    against safe `VACUUM INTO` copies of `l1.sqlite`/`l3.sqlite` (N/A on
+    `join`), and validates `skills/wefty/SKILL.md` confined via `os.OpenRoot`.
+  - Reports clear pass/refusal in both text and `--json` formats and explicitly
+    distinguishes verification from configured production trust
+    (`trust_configured: false`, `trust_source: "unconfigured_production"` until
+    Gate 2 real trust anchors + rollout activation; temporary test keys are
+    available only through an internal test seam).
+- **Follow-up Stage 1B-3 signed apply invariants (captured for separate PR; NOT coded here):**
+  - Prior additive commits on `brain/wefty-1726-upgrade-wiring` (`9edd50ef`,
+    `7d56032c`, `363d9ce8`) remain preserved in branch history as design input
+    for the separate signed apply PR. That follow-up must satisfy all of:
+    1. **Anti-downgrade floor durability across every terminal path:** the
+       verified candidate floor must survive failed/refused rollback (plain
+       nonrolling and fleet), terminal rolling interruption / destructive
+       rollback refusal, and plain-to-fleet conversion without premature
+       mutation of the live install receipt (`setup-files.json`).
+    2. **One strict recovery decoder:** a single strict JSON decoder rejecting
+       exact/case-folded duplicate keys, unknown/conflicting fields, and signed
+       recovery records missing `candidate_floor`, while retaining valid legacy
+       v1 receipts and legacy non-signed drain/rolling recovery records.
+    3. **Atomic ownership and commit:** complete all verification, preflight,
+       and skills validation before any existing-state mutation; durably persist
+       recovery floor ownership before live writes; fail closed on unresolved
+       signed recovery records; and preserve signed vs source `upgrade_source`
+       identity across every recovery path.
   - Fresh-install bootstrap (`install.sh` independently authenticating `wefty`
-    via `ssh-keygen -Y verify` + exact SHA-256 before execution), Gate 2 trust
-    anchor provisioning, and operational rollout remain separate stages.
+    via `ssh-keygen -Y verify` + exact SHA-256 before execution), advisory
+    update checks on `status`/`doctor`, Gate 2 trust anchor provisioning, and
+    operational rollout activation remain separate stages.
 - `.github/workflows/release-validate.yml` runs on PRs and `main` with strictly
   `permissions: { contents: read }`, `persist-credentials: false`,
   `go-version-file: go.mod`, 40-hex SHA-pinned actions, zero secrets, zero

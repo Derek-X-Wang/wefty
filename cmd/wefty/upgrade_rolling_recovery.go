@@ -277,7 +277,7 @@ func (r *rollingUpgrade) rollbackCandidate(ctx context.Context, drain *upgradeDr
 			}
 			written[filepath.Join(r.paths.binRel, name)] = digest
 		}
-		if err = refreshRollingPartialReceipt(r.paths, written, higherReleaseTag(r.receipt.CandidateFloor, r.receipt.Candidate.Version), !r.receipt.SignedRelease); err != nil {
+		if err = refreshRollingPartialReceipt(r.paths, written); err != nil {
 			return err
 		}
 	}
@@ -322,13 +322,6 @@ func (r *rollingUpgrade) refuseDestructiveRollback(ctx context.Context) error {
 	r.receipt.RecoveryState = "rollback_refused"
 	if err = r.persist(r.receipt.Phase); err != nil {
 		return err
-	}
-	if r.receipt.SignedRelease {
-		if floor := higherReleaseTag(r.receipt.CandidateFloor, r.receipt.Candidate.Version); floor != "" {
-			if err = refreshRollingPartialReceipt(r.paths, nil, floor, false); err != nil {
-				return err
-			}
-		}
 	}
 	return &destructiveRollingRollbackError{apiResponseError: apiResponseError{APIError: contract.APIError{Code: contract.ErrorConflict, Message: fmt.Sprintf("destructive rolling rollback refused: new primary accepted %d active Attempts; compatible replacement and complete work accounting are unverified; all generations, live databases and receipts retained. When the primary control adapter answers, run wefty upgrade --rolling to a fixed build; otherwise follow the manual repair in docs/contracts/plain-node-upgrade.md", len(accepted)), Details: map[string]any{"reason": "destructive_rollback", "operation_id": r.receipt.OperationID, "candidate_generation_id": r.receipt.Candidate.ID, "accepted_attempts": accepted, "forward_command": "wefty upgrade --rolling", "manual_repair": "docs/contracts/plain-node-upgrade.md#manual-repair-after-destructive-rollback-refusal"}}}}
 }
@@ -539,7 +532,7 @@ func readRollingDrain(config string) (*upgradeDrainReceipt, error) {
 	return &receipt, nil
 }
 
-func refreshRollingPartialReceipt(paths setupPaths, written map[string]string, candidateVersion string, usedSource bool) error {
+func refreshRollingPartialReceipt(paths setupPaths, written map[string]string) error {
 	root, err := os.OpenRoot(paths.config)
 	if err != nil {
 		return err
@@ -556,14 +549,8 @@ func refreshRollingPartialReceipt(paths setupPaths, written map[string]string, c
 	if manifest.Version != 1 {
 		return generationControlConflict("invalid partial installation manifest")
 	}
-	manifest.AntiDowngradeFloor = higherReleaseTag(
-		higherReleaseTag(manifest.AntiDowngradeFloor, manifest.InstalledVersion),
-		candidateVersion,
-	)
 	manifest.InstalledVersion = ""
-	if usedSource {
-		manifest.UpgradeSource = true
-	}
+	manifest.UpgradeSource = true
 	if manifest.Files == nil {
 		manifest.Files = map[string]string{}
 	}

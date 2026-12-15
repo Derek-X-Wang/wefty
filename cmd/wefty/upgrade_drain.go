@@ -19,7 +19,6 @@ import (
 	"github.com/Derek-X-Wang/wefty/internal/connprofile"
 	"github.com/Derek-X-Wang/wefty/internal/durable"
 	"github.com/Derek-X-Wang/wefty/internal/fabricconfig"
-	"github.com/Derek-X-Wang/wefty/internal/releaseverify"
 	"github.com/Derek-X-Wang/wefty/l1"
 )
 
@@ -49,8 +48,6 @@ type upgradeDrainReceipt struct {
 	OldBoot           string                          `json:"old_boot,omitempty"`
 	Services          []l1.NodeActiveAttempt          `json:"services,omitempty"`
 	ServiceQuiescence *agent.UpgradeServiceQuiescence `json:"service_quiescence,omitempty"`
-	SignedRelease     bool                            `json:"signed_release,omitempty"`
-	CandidateFloor    string                          `json:"candidate_floor,omitempty"`
 	restarted         []string
 	claimsDisabled    bool
 	counts            upgradeDrainCounts
@@ -92,23 +89,12 @@ func readUpgradeDrain(config string) (*upgradeDrainReceipt, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := rejectDuplicateJSONKeys(payload); err != nil {
-		return nil, fmt.Errorf("invalid upgrade drain receipt: %w", err)
-	}
 	var receipt upgradeDrainReceipt
 	if err := json.Unmarshal(payload, &receipt); err != nil {
 		return nil, err
 	}
 	if receipt.Version != 1 || !filepath.IsAbs(receipt.Home) || receipt.NodeID == "" || receipt.Revision < 0 || (receipt.RestoreClaims && !strings.HasPrefix(receipt.Reason, upgradeIntentPrefix)) {
 		return nil, errors.New("invalid upgrade drain receipt")
-	}
-	if receipt.CandidateFloor != "" {
-		if _, _, err := releaseverify.ParseReleaseTag(receipt.CandidateFloor); err != nil {
-			return nil, fmt.Errorf("invalid upgrade drain candidate floor: %w", err)
-		}
-	}
-	if receipt.SignedRelease && receipt.CandidateFloor == "" {
-		return nil, errors.New("invalid signed upgrade drain receipt: missing candidate_floor")
 	}
 	return &receipt, nil
 }
@@ -146,7 +132,6 @@ func beginUpgradeDrain(ctx context.Context, op upgradeHost, paths setupPaths, pr
 	receipt := &upgradeDrainReceipt{
 		Home: paths.home, Version: 1, NodeID: node.NodeID, Revision: node.IntentRevision,
 		Reason: node.IntentReason, PreviousReason: node.IntentReason, RestoreClaims: node.ClaimsEnabled,
-		SignedRelease: op.requestRelease, CandidateFloor: op.signedCandidateFloor,
 		claimsDisabled: !node.ClaimsEnabled, deadline: deadline, disableNotSent: true,
 	}
 	budgetError := func() error {
@@ -527,14 +512,6 @@ func recoverUpgradeDrain(ctx context.Context, op upgradeHost, paths setupPaths, 
 	}
 	if receipt.NodeID != profile.Identities.Node {
 		return nil, errors.New("upgrade drain receipt names a different node")
-	}
-	if receipt.SignedRelease && receipt.CandidateFloor != "" {
-		// Durably promote the interrupted signed candidate floor into setup-files.json
-		// before finishUpgradeDrain removes upgrade-drain.json so the floor cannot be
-		// lost in any crash window between drain removal and subsequent activation.
-		if err := persistSignedAntiDowngradeFloor(paths, receipt.CandidateFloor); err != nil {
-			return nil, fmt.Errorf("persist interrupted signed floor: %w", err)
-		}
 	}
 	if err := finishUpgradeDrain(ctx, op, paths, profile, receipt, true, out); err != nil {
 		// Recovery completed when it removed its receipt; only a notice failed.
