@@ -115,7 +115,7 @@ func runAssemble(args []string) error {
 	privKeyPath := fs.String("private-key-file", "", "path to OpenSSH Ed25519 private key")
 	ephemeralTestKey := fs.Bool("ephemeral-test-key", false, "generate an ephemeral Ed25519 test keypair in memory (requires --test-only)")
 	testOnly := fs.Bool("test-only", false, "mark manifest test_only=true (refused by production clients)")
-	requireFull := fs.Bool("require-full-matrix", false, "require all 4 Unix platform tarballs to be present")
+	requireFull := fs.Bool("require-full-matrix", true, "require all 4 Unix platform tarballs to be present")
 	appleTeamID := fs.String("apple-team-id", "", "optional Apple Team ID for notarized darwin targets")
 	appleNotarizedDarwin := fs.Bool("apple-notarized-darwin", false, "mark darwin targets as Apple notarized")
 	if err := fs.Parse(args); err != nil {
@@ -169,23 +169,22 @@ func runAssemble(args []string) error {
 	}
 
 	res, err := releasepkg.AssembleRelease(releasepkg.AssembleOptions{
-		Repo:                    *repoSlug,
-		Tag:                     *tag,
-		Commit:                  *commit,
-		GoVersion:               goVer,
-		PublishedAt:             time.Now().UTC(),
-		DownloadBaseURL:         *downloadBase,
-		KeyID:                   *keyID,
-		PrivateKey:              priv,
-		TrustedKeys:             trusted,
-		TestOnly:                *testOnly,
-		RequireFullMatrix:       *requireFull,
-		ArchivesDir:             *archivesDir,
-		OutputDir:               *outDir,
-		AppleNotarized:          notarized,
-		AppleTeamID:             *appleTeamID,
-		WriteTestAllowedSigners: *testOnly,
-		ArchiveLimits:           toolArchiveLimits.WithDefaults(),
+		Repo:              *repoSlug,
+		Tag:               *tag,
+		Commit:            *commit,
+		GoVersion:         goVer,
+		PublishedAt:       time.Now().UTC(),
+		DownloadBaseURL:   *downloadBase,
+		KeyID:             *keyID,
+		PrivateKey:        priv,
+		TrustedKeys:       trusted,
+		TestOnly:          *testOnly,
+		RequireFullMatrix: *requireFull,
+		ArchivesDir:       *archivesDir,
+		OutputDir:         *outDir,
+		AppleNotarized:    notarized,
+		AppleTeamID:       *appleTeamID,
+		ArchiveLimits:     toolArchiveLimits.WithDefaults(),
 	})
 	if err != nil {
 		return err
@@ -193,18 +192,14 @@ func runAssemble(args []string) error {
 
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
-	out := map[string]any{
+	return enc.Encode(map[string]any{
 		"manifest_path":   res.ManifestPath,
 		"signature_path":  res.SignaturePath,
 		"sha256sums_path": res.SHA256SumsPath,
 		"key_id":          *keyID,
 		"public_key":      pubStr,
 		"targets":         len(res.Manifest.Targets),
-	}
-	if res.TestAllowedSignersPath != "" {
-		out["test_allowed_signers_path"] = res.TestAllowedSignersPath
-	}
-	return enc.Encode(out)
+	})
 }
 
 func runVerify(args []string) error {
@@ -251,15 +246,17 @@ func runVerify(args []string) error {
 
 	limits := toolArchiveLimits.WithDefaults()
 	verifyOpts := releaseverify.OfflineVerifyOptions{
-		Dir:               *dir,
-		ExpectedRepo:      *repoSlug,
-		ExpectedTag:       *tag,
-		DownloadBaseURL:   *downloadBase,
-		TrustedKeys:       trusted,
-		ExpectedKeyID:     expectedKey,
-		AllowTestOnly:     *allowTest,
-		RequireFullMatrix: *requireFull,
-		ArchiveLimits:     limits,
+		Dir:                   *dir,
+		ExpectedRepo:          *repoSlug,
+		ExpectedTag:           *tag,
+		DownloadBaseURL:       *downloadBase,
+		TrustedKeys:           trusted,
+		ExpectedKeyID:         expectedKey,
+		AllowTestOnly:         *allowTest,
+		RequireFullMatrix:     *requireFull,
+		VerifySHA256Sums:      true,
+		RequireExactInventory: true,
+		ArchiveLimits:         limits,
 	}
 	res, err := releaseverify.VerifyOfflineReleaseDir(verifyOpts)
 	if err != nil {
@@ -334,6 +331,8 @@ func runOfflineNegativeControls(srcDir string, manifest releaseverify.Manifest, 
 	o1 := baseOpts
 	o1.Dir = d1
 	o1.RequireFullMatrix = false
+	o1.VerifySHA256Sums = false
+	o1.RequireExactInventory = false
 	if _, err := releaseverify.VerifyOfflineReleaseDir(o1); !errors.Is(err, releaseverify.ErrSignatureInvalid) {
 		return fmt.Errorf("negative control failed (tampered manifest): want ErrSignatureInvalid, got %v", err)
 	}
@@ -365,6 +364,8 @@ func runOfflineNegativeControls(srcDir string, manifest releaseverify.Manifest, 
 	o2 := baseOpts
 	o2.Dir = d2
 	o2.RequireFullMatrix = false
+	o2.VerifySHA256Sums = false
+	o2.RequireExactInventory = false
 	if _, err := releaseverify.VerifyOfflineReleaseDir(o2); err == nil || (!errors.Is(err, releaseverify.ErrDigestMismatch) && !errors.Is(err, releaseverify.ErrArchiveTrailerInvalid)) {
 		return fmt.Errorf("negative control failed (tampered archive): want ErrDigestMismatch or ErrArchiveTrailerInvalid, got %v", err)
 	}

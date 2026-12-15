@@ -3,10 +3,22 @@ package releaseverify
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 )
+
+// validKeyIDPattern restricts signing key IDs / OpenSSH allowed_signers
+// principals to safe ASCII identifiers (no whitespace, newlines, commas,
+// quotes, wildcards, or comment characters).
+var validKeyIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+// IsValidKeyID reports whether id is a valid release signing key identifier
+// and safe OpenSSH allowed_signers principal.
+func IsValidKeyID(id string) bool {
+	return validKeyIDPattern.MatchString(id)
+}
 
 // KeyStatus indicates the lifecycle state of a release signing key.
 type KeyStatus string
@@ -49,8 +61,8 @@ var ErrNoTrustedKeys = errors.New("no trusted release signing keys are configure
 
 // Validate ensures a TrustedKey entry is well-formed and uses Ed25519.
 func (k TrustedKey) Validate() (ssh.PublicKey, error) {
-	if k.ID == "" {
-		return nil, fmt.Errorf("%w: trusted key id must not be empty", ErrSignatureInvalid)
+	if !IsValidKeyID(k.ID) {
+		return nil, fmt.Errorf("%w: trusted key id %q must match %s", ErrSignatureInvalid, k.ID, validKeyIDPattern.String())
 	}
 	switch k.Status {
 	case KeyActive, KeyRetiring:

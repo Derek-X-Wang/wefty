@@ -539,6 +539,18 @@ func InspectArchiveFile(archivePath, goos, goarch string, limits ArchiveLimits, 
 	}
 	defer f.Close()
 
+	return InspectOpenArchiveFile(f, goos, goarch, limits, copyDst)
+}
+
+// InspectOpenArchiveFile runs the shared bounded streaming archive walker over
+// an already-opened bounded regular file descriptor (eliminating TOCTOU between
+// opening an input file and creating any staged copy).
+func InspectOpenArchiveFile(f *os.File, goos, goarch string, limits ArchiveLimits, copyDst io.Writer) (ArchiveInspection, error) {
+	if !IsSupportedPlatform(goos, goarch) {
+		return ArchiveInspection{}, fmt.Errorf("%w: %s/%s", ErrUnsupportedPlatform, goos, goarch)
+	}
+	limits = limits.WithDefaults()
+
 	archiveHasher := sha256.New()
 	var teeDst io.Writer = archiveHasher
 	if copyDst != nil {
@@ -743,17 +755,18 @@ func walkBoundedTarGz(btg *BoundedTarGz, goos, goarch string) (ArchiveInspection
 
 // OfflineVerifyOptions configures offline verification of an assembled release directory.
 type OfflineVerifyOptions struct {
-	Dir               string
-	ExpectedRepo      string
-	ExpectedTag       string
-	DownloadBaseURL   string
-	TrustedKeys       []TrustedKey
-	ExpectedKeyID     string
-	AllowTestOnly     bool
-	RequireFullMatrix bool
-	VerifySHA256Sums  bool
-	Now               time.Time
-	ArchiveLimits     ArchiveLimits
+	Dir                   string
+	ExpectedRepo          string
+	ExpectedTag           string
+	DownloadBaseURL       string
+	TrustedKeys           []TrustedKey
+	ExpectedKeyID         string
+	AllowTestOnly         bool
+	RequireFullMatrix     bool
+	VerifySHA256Sums      bool
+	RequireExactInventory bool
+	Now                   time.Time
+	ArchiveLimits         ArchiveLimits
 }
 
 // OfflineVerifyResult summarizes a verified offline release directory.
@@ -877,6 +890,12 @@ func VerifyOfflineReleaseDir(opts OfflineVerifyOptions) (OfflineVerifyResult, er
 		sumsVerified = true
 	}
 
+	if opts.RequireExactInventory {
+		if err := VerifyExactReleaseDirInventory(opts.Dir, manifest); err != nil {
+			return OfflineVerifyResult{}, err
+		}
+	}
+
 	return OfflineVerifyResult{
 		Manifest:      manifest,
 		Signature:     sigRes,
@@ -884,6 +903,42 @@ func VerifyOfflineReleaseDir(opts OfflineVerifyOptions) (OfflineVerifyResult, er
 		RolesVerified: rolesVerified,
 		SumsVerified:  sumsVerified,
 	}, nil
+}
+
+// VerifyExactReleaseDirInventory enforces the single output-directory invariant:
+// dir must contain ONLY the archives listed in manifest.Targets plus the fixed
+// signed-manifest and checksum sidecars (wefty-release-manifest.json,
+// wefty-release-manifest.json.sig, SHA256SUMS), with zero extra or missing entries.
+func VerifyExactReleaseDirInventory(dir string, manifest Manifest) error {
+	expected := map[string]bool{
+		ManifestFilename:          true,
+		ManifestSignatureFilename: true,
+		SHA256SumsFilename:        true,
+	}
+	for _, target := range manifest.Targets {
+		expected[target.Archive] = true
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("read release directory inventory: %w", err)
+	}
+	found := map[string]bool{}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !expected[name] {
+			return fmt.Errorf("%w: unexpected file %q in release directory", ErrUnexpectedArchiveEntry, name)
+		}
+		if entry.IsDir() {
+			return fmt.Errorf("%w: unexpected subdirectory %q in release directory", ErrNotRegularFile, name)
+		}
+		found[name] = true
+	}
+	for name := range expected {
+		if !found[name] {
+			return fmt.Errorf("%w: release directory missing %q", ErrMissingArchiveEntry, name)
+		}
+	}
+	return nil
 }
 
 func verifySHA256SumsFile(path string, expected map[string]string) error {

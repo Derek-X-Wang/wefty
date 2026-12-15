@@ -643,26 +643,24 @@ func TestAssembleAtomicDirectoryRenameOccupiedAndConcurrent(t *testing.T) {
 		Role:      releaseverify.KeyRoleRelease,
 	}
 
-	// 1. Fresh destination succeeds atomically and includes test-allowed-signers when requested.
+	// 1. Fresh destination succeeds atomically with exact inventory (manifest + sig + SHA256SUMS + archives only).
 	parent := t.TempDir()
 	outDir := filepath.Join(parent, "release-out")
 	res1, err := AssembleRelease(AssembleOptions{
 		Tag: "v0.2.0", Commit: commit, GoVersion: "1.27.4",
 		PublishedAt: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC),
 		KeyID:       key.ID, PrivateKey: priv, TrustedKeys: []releaseverify.TrustedKey{key},
-		TestOnly: true, WriteTestAllowedSigners: true,
-		ArchivesDir: pkgOut, OutputDir: outDir,
+		TestOnly: true, ArchivesDir: pkgOut, OutputDir: outDir,
 	})
 	if err != nil {
 		t.Fatalf("initial assemble failed: %v", err)
 	}
-	if _, err := os.Stat(res1.TestAllowedSignersPath); err != nil {
-		t.Fatalf("expected atomically published test-allowed-signers: %v", err)
+	if err := releaseverify.VerifyExactReleaseDirInventory(outDir, res1.Manifest); err != nil {
+		t.Fatalf("promoted dir failed exact inventory check: %v", err)
 	}
 	origManifest, _ := os.ReadFile(res1.ManifestPath)
 	origSig, _ := os.ReadFile(res1.SignaturePath)
 	origSums, _ := os.ReadFile(res1.SHA256SumsPath)
-	origSigners, _ := os.ReadFile(res1.TestAllowedSignersPath)
 	origCopiedArch, _ := os.ReadFile(filepath.Join(outDir, meta.Archive))
 
 	// 2. Occupied destination is refused immediately with ErrOutputExists and zero writes;
@@ -671,8 +669,7 @@ func TestAssembleAtomicDirectoryRenameOccupiedAndConcurrent(t *testing.T) {
 		Tag: "v0.2.0", Commit: commit, GoVersion: "1.27.4",
 		PublishedAt: time.Date(2026, 12, 14, 13, 0, 0, 0, time.UTC),
 		KeyID:       key.ID, PrivateKey: priv, TrustedKeys: []releaseverify.TrustedKey{key},
-		TestOnly: true, WriteTestAllowedSigners: true,
-		ArchivesDir: pkgOut, OutputDir: outDir,
+		TestOnly: true, ArchivesDir: pkgOut, OutputDir: outDir,
 	})
 	if !errors.Is(err, ErrOutputExists) {
 		t.Fatalf("want ErrOutputExists on occupied destination, got %v", err)
@@ -680,9 +677,8 @@ func TestAssembleAtomicDirectoryRenameOccupiedAndConcurrent(t *testing.T) {
 	gotManifest, _ := os.ReadFile(res1.ManifestPath)
 	gotSig, _ := os.ReadFile(res1.SignaturePath)
 	gotSums, _ := os.ReadFile(res1.SHA256SumsPath)
-	gotSigners, _ := os.ReadFile(res1.TestAllowedSignersPath)
 	gotCopiedArch, _ := os.ReadFile(filepath.Join(outDir, meta.Archive))
-	if !bytes.Equal(origManifest, gotManifest) || !bytes.Equal(origSig, gotSig) || !bytes.Equal(origSums, gotSums) || !bytes.Equal(origSigners, gotSigners) || !bytes.Equal(origCopiedArch, gotCopiedArch) {
+	if !bytes.Equal(origManifest, gotManifest) || !bytes.Equal(origSig, gotSig) || !bytes.Equal(origSums, gotSums) || !bytes.Equal(origCopiedArch, gotCopiedArch) {
 		t.Fatal("occupied-destination rejection mutated previous outputs")
 	}
 	if entries, _ := os.ReadDir(parent); len(entries) != 1 {
@@ -751,8 +747,7 @@ func TestAssembleAtomicDirectoryRenameOccupiedAndConcurrent(t *testing.T) {
 				Tag: "v0.2.0", Commit: commit, GoVersion: "1.27.4",
 				PublishedAt: time.Date(2026, 12, 14, 12, idx, 0, 0, time.UTC),
 				KeyID:       key.ID, PrivateKey: priv, TrustedKeys: []releaseverify.TrustedKey{key},
-				TestOnly: true, WriteTestAllowedSigners: true,
-				ArchivesDir: pkgOut, OutputDir: raceOut,
+				TestOnly: true, ArchivesDir: pkgOut, OutputDir: raceOut,
 			})
 		}(i)
 	}
@@ -774,19 +769,95 @@ func TestAssembleAtomicDirectoryRenameOccupiedAndConcurrent(t *testing.T) {
 		t.Fatalf("concurrent race results: successes=%d, ErrOutputExists=%d (want 1 and 1)", successes, outputExistsErrs)
 	}
 	if _, err := releaseverify.VerifyOfflineReleaseDir(releaseverify.OfflineVerifyOptions{
-		Dir:              raceOut,
-		ExpectedTag:      "v0.2.0",
-		TrustedKeys:      []releaseverify.TrustedKey{key},
-		ExpectedKeyID:    key.ID,
-		AllowTestOnly:    true,
-		VerifySHA256Sums: true,
+		Dir:                   raceOut,
+		ExpectedTag:           "v0.2.0",
+		TrustedKeys:           []releaseverify.TrustedKey{key},
+		ExpectedKeyID:         key.ID,
+		AllowTestOnly:         true,
+		VerifySHA256Sums:      true,
+		RequireExactInventory: true,
 	}); err != nil {
 		t.Fatalf("winner of concurrent assembly failed offline verification: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(raceOut, "test-allowed-signers")); err != nil {
-		t.Fatalf("winner missing test-allowed-signers: %v", err)
-	}
 	if entries, _ := os.ReadDir(raceParent); len(entries) != 1 {
 		t.Fatalf("concurrent assembly left leftover staging dirs in parent: %d entries", len(entries))
+	}
+}
+
+func TestAssembleAbortsOnVanishedSelectedInputAndInvalidKeyID(t *testing.T) {
+	repo := makeFakeRepo(t)
+	commit := strings.Repeat("b", 40)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+
+	archivesDir := t.TempDir()
+	for _, platform := range []string{"linux/amd64", "darwin/arm64"} {
+		goos, goarch, _ := strings.Cut(platform, "/")
+		binDir := t.TempDir()
+		payload := fakeExec(goos, goarch)
+		for _, bin := range releaseverify.AllReleaseBinaries {
+			if err := os.WriteFile(filepath.Join(binDir, bin), payload, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := PackageTargetArchive(TargetBuildOptions{
+			RepoRoot: repo, Tag: "v0.2.0", Commit: commit, GOOS: goos, GOARCH: goarch, OutputDir: archivesDir,
+		}, binDir); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Invalid key_id principal rejected before any staging or signing.
+	badKeyParent := t.TempDir()
+	badKeyOut := filepath.Join(badKeyParent, "out")
+	_, err = AssembleRelease(AssembleOptions{
+		Tag: "v0.2.0", Commit: commit, GoVersion: "1.27.4",
+		KeyID: "bad key\n*", PrivateKey: priv,
+		TrustedKeys: []releaseverify.TrustedKey{{
+			ID: "bad key\n*", PublicKey: pubLine, Status: releaseverify.KeyActive, Role: releaseverify.KeyRoleRelease,
+		}},
+		ArchivesDir: archivesDir, OutputDir: badKeyOut,
+	})
+	if !errors.Is(err, releaseverify.ErrManifestInvalid) {
+		t.Fatalf("want ErrManifestInvalid for malformed key_id, got %v", err)
+	}
+	if entries, _ := os.ReadDir(badKeyParent); len(entries) != 0 {
+		t.Fatalf("malformed key_id left entries in parent: %d", len(entries))
+	}
+
+	// 2. Selected input vanishes between discovery and open in partial-matrix mode:
+	// MUST abort assembly (never skip or promote an empty unsigned archive).
+	vanishParent := t.TempDir()
+	vanishOut := filepath.Join(vanishParent, "out")
+	vanishTarget := filepath.Join(archivesDir, releaseverify.ArchiveName("v0.2.0", "darwin", "arm64"))
+	key := releaseverify.TrustedKey{
+		ID: "wefty-vanish-test", PublicKey: pubLine, Status: releaseverify.KeyActive, Role: releaseverify.KeyRoleRelease,
+	}
+	_, err = AssembleRelease(AssembleOptions{
+		Tag: "v0.2.0", Commit: commit, GoVersion: "1.27.4",
+		KeyID: key.ID, PrivateKey: priv, TrustedKeys: []releaseverify.TrustedKey{key},
+		RequireFullMatrix: false,
+		ArchivesDir:       archivesDir, OutputDir: vanishOut,
+		beforeOpenSelected: func(archivePath string) {
+			if archivePath == vanishTarget {
+				_ = os.Remove(archivePath)
+			}
+		},
+	})
+	if !errors.Is(err, releaseverify.ErrMissingArchiveEntry) || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("want ErrMissingArchiveEntry + os.ErrNotExist on vanished selected archive, got %v", err)
+	}
+	if _, statErr := os.Lstat(vanishOut); !os.IsNotExist(statErr) {
+		t.Fatalf("vanished-input failure must not create destination dir: %v", statErr)
+	}
+	if entries, _ := os.ReadDir(vanishParent); len(entries) != 0 {
+		t.Fatalf("vanished-input failure left staging dirs in parent: %d", len(entries))
 	}
 }

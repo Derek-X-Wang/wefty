@@ -21,12 +21,32 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-func fakeLinuxAMD64ELF() []byte {
+func fakeExec(goos, goarch string) []byte {
+	if goos == "darwin" {
+		var buf bytes.Buffer
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(0xfeedfacf))
+		cpu := uint32(0x01000007)
+		if goarch == "arm64" {
+			cpu = 0x0100000c
+		}
+		_ = binary.Write(&buf, binary.LittleEndian, cpu)
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(0))
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(2))
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(0))
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(0))
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(0))
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(0))
+		return buf.Bytes()
+	}
 	hdr := make([]byte, 64)
 	copy(hdr[0:4], []byte{0x7f, 'E', 'L', 'F'})
 	hdr[4], hdr[5], hdr[6] = 2, 1, 1
 	binary.LittleEndian.PutUint16(hdr[16:18], 2)
-	binary.LittleEndian.PutUint16(hdr[18:20], 62)
+	if goarch == "arm64" {
+		binary.LittleEndian.PutUint16(hdr[18:20], 183)
+	} else {
+		binary.LittleEndian.PutUint16(hdr[18:20], 62)
+	}
 	binary.LittleEndian.PutUint32(hdr[20:24], 1)
 	binary.LittleEndian.PutUint16(hdr[52:54], 64)
 	return hdr
@@ -35,6 +55,7 @@ func fakeLinuxAMD64ELF() []byte {
 func writeSignedManifestFixture(t *testing.T, m releaseverify.Manifest, priv ed25519.PrivateKey, pubLine string) (string, string) {
 	t.Helper()
 	dir := t.TempDir()
+	keyDir := t.TempDir()
 	raw, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		t.Fatal(err)
@@ -50,7 +71,7 @@ func writeSignedManifestFixture(t *testing.T, m releaseverify.Manifest, priv ed2
 	if err := os.WriteFile(filepath.Join(dir, releaseverify.ManifestSignatureFilename), sig, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	pubPath := filepath.Join(dir, "key.pub")
+	pubPath := filepath.Join(keyDir, "key.pub")
 	if err := os.WriteFile(pubPath, []byte(pubLine+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -76,19 +97,19 @@ func captureStdout(t *testing.T, fn func() error) (string, error) {
 	return string(out), runErr
 }
 
-func buildSyntheticLinuxArchive(t *testing.T) ([]byte, int64) {
+func buildSyntheticPlatformArchive(t *testing.T, goos, goarch string) ([]byte, int64) {
 	t.Helper()
-	elfBytes := fakeLinuxAMD64ELF()
+	execBytes := fakeExec(goos, goarch)
 	var tarBuf bytes.Buffer
 	tw := tar.NewWriter(&tarBuf)
 	for _, e := range []struct {
 		name string
 		body []byte
 	}{
-		{"bin/wefty", elfBytes},
-		{"bin/wefty-l1", elfBytes},
-		{"bin/wefty-l3", elfBytes},
-		{"bin/wefty-agent", elfBytes},
+		{"bin/wefty", execBytes},
+		{"bin/wefty-l1", execBytes},
+		{"bin/wefty-l3", execBytes},
+		{"bin/wefty-agent", execBytes},
 		{releaseverify.SkillArchivePath, []byte("# skill\n")},
 	} {
 		if err := tw.WriteHeader(&tar.Header{Name: e.name, Typeflag: tar.TypeReg, Mode: 0o755, Size: int64(len(e.body))}); err != nil {
@@ -215,7 +236,7 @@ func TestRunVerifyOfflineNegativeControlsAndBoundaryEnforcement(t *testing.T) {
 		Role:      releaseverify.KeyRoleRelease,
 	}
 
-	archiveBytes, exactDecomp := buildSyntheticLinuxArchive(t)
+	archiveBytes, exactDecomp := buildSyntheticPlatformArchive(t, "linux", "amd64")
 	exactComp := int64(len(archiveBytes))
 	tag := "v0.2.0"
 	archiveName := releaseverify.ArchiveName(tag, "linux", "amd64")
@@ -238,7 +259,8 @@ func TestRunVerifyOfflineNegativeControlsAndBoundaryEnforcement(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	pubPath := filepath.Join(outDir, "key.pub")
+	keyDir := t.TempDir()
+	pubPath := filepath.Join(keyDir, "key.pub")
 	if err := os.WriteFile(pubPath, []byte(pubLine+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -333,16 +355,19 @@ func TestRunAssemblePublishesAtomicallyAndRefusesOccupiedDest(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repoDir, "go.mod"), []byte("module example.com/test\n\ngo 1.27.4\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	archiveBytes, _ := buildSyntheticLinuxArchive(t)
 	tag := "v0.0.0-test.1"
 	archivesDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(archivesDir, releaseverify.ArchiveName(tag, "linux", "amd64")), archiveBytes, 0o644); err != nil {
-		t.Fatal(err)
+	for _, platform := range releaseverify.SupportedPlatforms {
+		goos, goarch, _ := strings.Cut(platform, "/")
+		archBytes, _ := buildSyntheticPlatformArchive(t, goos, goarch)
+		if err := os.WriteFile(filepath.Join(archivesDir, releaseverify.ArchiveName(tag, goos, goarch)), archBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	parent := t.TempDir()
 	outDir := filepath.Join(parent, "assembled")
-	if _, err := captureStdout(t, func() error {
+	outJSON, err := captureStdout(t, func() error {
 		return runAssemble([]string{
 			"--repo-root", repoDir,
 			"--tag", tag,
@@ -352,15 +377,50 @@ func TestRunAssemblePublishesAtomicallyAndRefusesOccupiedDest(t *testing.T) {
 			"--ephemeral-test-key",
 			"--test-only",
 		})
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("runAssemble into fresh dir failed: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(outDir, "test-allowed-signers")); err != nil {
-		t.Fatalf("expected test-allowed-signers in atomically published dir: %v", err)
+
+	// Single promoted-directory invariant: exact 4 archives + manifest + sig + SHA256SUMS (7 files, zero test-allowed-signers).
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 7 {
+		t.Fatalf("promoted dir has %d entries, want exact 7 (4 archives + manifest + sig + SHA256SUMS)", len(entries))
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "test-allowed-signers")); !os.IsNotExist(err) {
+		t.Fatal("promoted release directory must not contain test-allowed-signers")
+	}
+
+	// Verify the promoted directory offline with public key stored outside outDir.
+	var meta struct {
+		KeyID     string `json:"key_id"`
+		PublicKey string `json:"public_key"`
+	}
+	if err := json.Unmarshal([]byte(outJSON), &meta); err != nil {
+		t.Fatal(err)
+	}
+	pubPath := filepath.Join(t.TempDir(), "ephemeral.pub")
+	if err := os.WriteFile(pubPath, []byte(meta.PublicKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := captureStdout(t, func() error {
+		return runVerify([]string{
+			"--dir", outDir,
+			"--tag", tag,
+			"--public-key-file", pubPath,
+			"--key-id", meta.KeyID,
+			"--allow-test-only",
+			"--require-full-matrix",
+		})
+	}); err != nil {
+		t.Fatalf("runVerify on atomically promoted 4-target dir failed: %v", err)
 	}
 
 	// Re-running into the now-occupied destination refuses with ErrOutputExists.
-	err := runAssemble([]string{
+	err = runAssemble([]string{
 		"--repo-root", repoDir,
 		"--tag", tag,
 		"--commit", strings.Repeat("a", 40),

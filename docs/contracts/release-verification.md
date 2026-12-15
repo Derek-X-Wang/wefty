@@ -92,18 +92,21 @@ walker (`internal/releaseverify.InspectArchiveFile` / `OpenBoundedTarGz`):
 - **Sign only validated inputs & single atomic directory rename:**
   - `AssembleRelease` requires a fresh (non-existent) `OutputDir` and refuses
     any already-existing destination with `ErrOutputExists` and zero writes.
-  - It validates every archive through `InspectArchiveFile`, rejects
-    unexpected/mislabeled archive filenames, duplicates, symlinks, hardlinks,
-    path traversals, mislabeled binaries, missing entries, and invalid manifest
-    invariants **before** signing.
-  - All outputs (validated `*.tar.gz` copies, `wefty-release-manifest.json`,
-    `wefty-release-manifest.json.sig`, `SHA256SUMS`, and optional
-    `test-allowed-signers` when `--test-only` is set) are written, fsynced, and
-    self-verified offline (`VerifyOfflineReleaseDir`) inside a hidden sibling
-    staging directory on the same filesystem, then published as a complete set
-    via **one** atomic `os.Rename(stageDir, outDir)`. Any failing or losing
-    concurrent assembly cleans up its staging directory and never leaves mixed
-    or partial outputs.
+  - It constructs its candidate set from opened bounded files; once a target is
+    selected, any missing/vanished/read error aborts assembly rather than
+    skipping it. Every archive is validated through `InspectOpenArchiveFile`,
+    rejecting unexpected/mislabeled archive filenames, duplicates, symlinks,
+    hardlinks, path traversals, mislabeled binaries, missing entries, malformed
+    `key_id` principals, and invalid manifest invariants **before** signing.
+  - **Single promoted-directory invariant:** the atomically published directory
+    contains **exact** manifest archives plus `wefty-release-manifest.json`,
+    `wefty-release-manifest.json.sig`, and `SHA256SUMS` — and nothing else (any
+    test `allowed_signers` helper lives in test/CI scratch outside the release
+    directory). All files are fsynced and verified offline (`VerifyOfflineReleaseDir`
+    with `VerifySHA256Sums` + `RequireExactInventory`) inside a hidden sibling
+    staging directory on the same filesystem, then published via **one** atomic
+    `os.Rename(stageDir, outDir)`. Any failing or losing concurrent assembly
+    cleans up its staging directory and never leaves mixed or partial outputs.
 - **Target-independent manifest validation:**
   - `ValidateManifestMetadata` and `ValidateAllManifestTargets` validate
     schema, identity, `test_only`, skill digests, and supported-platform target

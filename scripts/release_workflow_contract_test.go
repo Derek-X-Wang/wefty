@@ -60,6 +60,7 @@ func TestReleaseWorkflowValidateIsReadOnlyAndSecretless(t *testing.T) {
 		"--install-template",
 		"verify-native",
 		"--verify-all-targets",
+		"$out_dir/test-allowed-signers",
 	} {
 		if strings.Contains(text, forbidden) {
 			t.Errorf("%s must not contain %q", path, forbidden)

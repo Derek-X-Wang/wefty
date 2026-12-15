@@ -322,6 +322,18 @@ func TestVerifySSHSigKeyRotationRecoveryAndErrorCategories(t *testing.T) {
 	if _, err := VerifySSHSig(payload, sigActive, []TrustedKey{expiredKey}, expiredKey.ID, now); !errors.Is(err, ErrSignatureInvalid) {
 		t.Fatalf("expected ErrSignatureInvalid on expired key, got %v", err)
 	}
+
+	// Malformed OpenSSH allowed_signers principals are rejected by Validate and AllowedSignersLine.
+	for _, badID := range []string{"", "bad key", "bad\nkey", "a,b", "*", "wefty-*", `bad"quote`, "#comment", "-leading-dash"} {
+		badKey := keyActive
+		badKey.ID = badID
+		if _, err := badKey.Validate(); !errors.Is(err, ErrSignatureInvalid) {
+			t.Errorf("TrustedKey.Validate(%q): want ErrSignatureInvalid, got %v", badID, err)
+		}
+		if _, err := AllowedSignersLine(badKey); !errors.Is(err, ErrSignatureInvalid) {
+			t.Errorf("AllowedSignersLine(%q): want ErrSignatureInvalid, got %v", badID, err)
+		}
+	}
 }
 
 func TestCompareReleaseTagsAndManifestValidationErrorCategories(t *testing.T) {
@@ -397,6 +409,7 @@ func TestCompareReleaseTagsAndManifestValidationErrorCategories(t *testing.T) {
 		{"test_only_disallowed_even_with_empty_targets", func(m *Manifest) { m.TestOnly = true; m.Targets = nil }, ErrManifestInvalid},
 		{"wrong_repo", func(m *Manifest) { m.Repo = "evil/wefty" }, ErrManifestInvalid},
 		{"wrong_tag", func(m *Manifest) { m.Tag = "v0.2.1"; m.Version = "v0.2.1" }, ErrManifestInvalid},
+		{"invalid_key_id_principal", func(m *Manifest) { m.KeyID = "bad key\n*" }, ErrManifestInvalid},
 		{"windows_target", func(m *Manifest) { m.Targets["windows/amd64"] = base.Targets["linux/amd64"] }, ErrUnsupportedPlatform},
 		{"unknown_platform", func(m *Manifest) { m.Targets = map[string]TargetAsset{"freebsd/amd64": base.Targets["linux/amd64"]} }, ErrUnsupportedPlatform},
 		{"oversized_archive_declared", func(m *Manifest) {
@@ -639,12 +652,13 @@ func TestVerifyOfflineReleaseDirHappyAndErrorCategories(t *testing.T) {
 	}
 
 	opts := OfflineVerifyOptions{
-		Dir:              dir,
-		ExpectedRepo:     DefaultRepo,
-		ExpectedTag:      tag,
-		TrustedKeys:      []TrustedKey{key},
-		ExpectedKeyID:    key.ID,
-		VerifySHA256Sums: true,
+		Dir:                   dir,
+		ExpectedRepo:          DefaultRepo,
+		ExpectedTag:           tag,
+		TrustedKeys:           []TrustedKey{key},
+		ExpectedKeyID:         key.ID,
+		VerifySHA256Sums:      true,
+		RequireExactInventory: true,
 	}
 	res, err := VerifyOfflineReleaseDir(opts)
 	if err != nil {
@@ -652,6 +666,18 @@ func TestVerifyOfflineReleaseDirHappyAndErrorCategories(t *testing.T) {
 	}
 	if !res.SumsVerified || !slices.Equal(res.RolesVerified, []string{"control-plane", "join"}) {
 		t.Fatalf("unexpected verify result: sums=%v roles=%v", res.SumsVerified, res.RolesVerified)
+	}
+
+	// Extra unverified file (e.g. stray sidecar or empty unsigned archive) breaks exact inventory invariant.
+	strayPath := filepath.Join(dir, "test-allowed-signers")
+	if err := os.WriteFile(strayPath, []byte("extra\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyOfflineReleaseDir(opts); !errors.Is(err, ErrUnexpectedArchiveEntry) {
+		t.Fatalf("want ErrUnexpectedArchiveEntry on extra file in release dir, got %v", err)
+	}
+	if err := os.Remove(strayPath); err != nil {
+		t.Fatal(err)
 	}
 
 	// Requiring full matrix fails on 1-target dir with ErrManifestInvalid.

@@ -163,8 +163,13 @@ jobs:
             --require-full-matrix \
             --verify-negative-controls
           (cd "$out_dir" && sha256sum -c SHA256SUMS)
+          allowed_signers="${RUNNER_TEMP}/test-allowed-signers"
+          printf '%s namespaces="wefty-release-manifest-v1" %s\n' \
+            "wefty-ci-ephemeral" \
+            "$(cat "${RUNNER_TEMP}/ephemeral_test_key.pub")" > "$allowed_signers"
+          chmod 600 "$allowed_signers"
           ssh-keygen -Y verify \
-            -f "$out_dir/test-allowed-signers" \
+            -f "$allowed_signers" \
             -I "wefty-ci-ephemeral" \
             -n "wefty-release-manifest-v1" \
             -s "$out_dir/wefty-release-manifest.json.sig" < "$out_dir/wefty-release-manifest.json"

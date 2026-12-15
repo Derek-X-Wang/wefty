@@ -308,8 +308,8 @@ func ValidateManifestMetadata(m Manifest, opts ManifestValidationOptions) error 
 	if !hex40Pattern.MatchString(m.Commit) {
 		return fmt.Errorf("%w: release manifest commit %q is not a valid 40-char lowercase hex SHA", ErrManifestInvalid, m.Commit)
 	}
-	if strings.TrimSpace(m.KeyID) == "" {
-		return fmt.Errorf("%w: release manifest key_id must not be empty", ErrManifestInvalid)
+	if !IsValidKeyID(m.KeyID) {
+		return fmt.Errorf("%w: release manifest key_id %q is invalid", ErrManifestInvalid, m.KeyID)
 	}
 	skillDigest, ok := m.Skills[SkillArchivePath]
 	if !ok {
