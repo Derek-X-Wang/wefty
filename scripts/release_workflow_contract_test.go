@@ -61,6 +61,7 @@ func TestReleaseWorkflowValidateIsReadOnlyAndSecretless(t *testing.T) {
 		"verify-native",
 		"--verify-all-targets",
 		"$out_dir/test-allowed-signers",
+		`tag="v0.0.0-test.${short_sha}"`,
 	} {
 		if strings.Contains(text, forbidden) {
 			t.Errorf("%s must not contain %q", path, forbidden)
@@ -84,6 +85,7 @@ func TestReleaseWorkflowValidateIsReadOnlyAndSecretless(t *testing.T) {
 		"--verify-negative-controls",
 		"sha256sum -c SHA256SUMS",
 		"ssh-keygen -Y verify",
+		`tag="v0.0.0-test.g${short_sha}"`,
 	} {
 		if !strings.Contains(text, required) {
 			t.Errorf("%s must exercise %q", path, required)
@@ -108,6 +110,27 @@ func TestReleaseWorkflowValidateIsReadOnlyAndSecretless(t *testing.T) {
 	}
 	if _, hasDispatch := onMap["workflow_dispatch"]; hasDispatch {
 		t.Errorf("%s should trigger only on pull_request and push to main", path)
+	}
+
+	// Both build and assemble/verify jobs must construct the exact same
+	// explicitly alphanumeric synthetic tag so 12-digit all-numeric SHA prefixes
+	// never collide with bounded numeric SemVer limits and archive names match.
+	const wantSyntheticTag = `tag="v0.0.0-test.g${short_sha}"`
+	for _, jobName := range []string{"release-matrix-build", "release-matrix-assemble-verify"} {
+		job, ok := doc.Jobs[jobName]
+		if !ok {
+			t.Fatalf("%s missing required job %s", path, jobName)
+		}
+		foundTag := false
+		for _, step := range job.Steps {
+			if strings.Contains(step.Run, wantSyntheticTag) {
+				foundTag = true
+				break
+			}
+		}
+		if !foundTag {
+			t.Errorf("%s job %s must construct synthetic tag with %s", path, jobName, wantSyntheticTag)
+		}
 	}
 
 	shaPinRe := regexp.MustCompile(`^[\w./-]+@[0-9a-f]{40}$`)

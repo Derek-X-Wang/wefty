@@ -57,6 +57,13 @@ var (
 	ErrManifestInvalid           = errors.New("invalid release manifest")
 	ErrDigestMismatch            = errors.New("digest mismatch")
 	ErrUnsupportedPlatform       = errors.New("unsupported platform")
+	ErrURLNotAllowed             = errors.New("release URL not allowed")
+	ErrRedirectBlocked           = errors.New("release redirect blocked")
+	ErrDownloadFailed            = errors.New("release download failed")
+	ErrDowngradeRefused          = errors.New("release downgrade refused")
+	ErrVersionOutOfRange         = errors.New("release version component out of supported range")
+	ErrStageExists               = errors.New("release staging destination already exists")
+	ErrCodesignInvalid           = errors.New("macOS codesign verification failed")
 )
 
 var allowedArchiveFiles = map[string]bool{
@@ -564,7 +571,7 @@ func InspectOpenArchiveFile(f *os.File, goos, goarch string, limits ArchiveLimit
 	}
 	defer btg.Close()
 
-	insp, err := walkBoundedTarGz(btg, goos, goarch)
+	insp, err := walkBoundedTarGz(btg, goos, goarch, nil)
 	if err != nil {
 		return ArchiveInspection{}, err
 	}
@@ -590,7 +597,7 @@ func InspectArchiveReader(r io.Reader, goos, goarch string, limits ArchiveLimits
 	}
 	defer btg.Close()
 
-	insp, err := walkBoundedTarGz(btg, goos, goarch)
+	insp, err := walkBoundedTarGz(btg, goos, goarch, nil)
 	if err != nil {
 		return ArchiveInspection{}, err
 	}
@@ -601,7 +608,34 @@ func InspectArchiveReader(r io.Reader, goos, goarch string, limits ArchiveLimits
 	return insp, nil
 }
 
-func walkBoundedTarGz(btg *BoundedTarGz, goos, goarch string) (ArchiveInspection, error) {
+type confinedExtractSink struct {
+	binRoot      *os.Root
+	skillRoot    *os.Root
+	requiredBins []string
+}
+
+func (s *confinedExtractSink) openForEntry(cleanName string) (*os.File, error) {
+	if s == nil {
+		return nil, nil
+	}
+	if strings.HasPrefix(cleanName, "bin/") {
+		binName := strings.TrimPrefix(cleanName, "bin/")
+		if !slices.Contains(s.requiredBins, binName) {
+			return nil, nil
+		}
+		return s.binRoot.OpenFile(binName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o755)
+	}
+	if cleanName == SkillArchivePath {
+		relSkill := strings.TrimPrefix(cleanName, "skills/")
+		if err := s.skillRoot.MkdirAll(filepath.Dir(filepath.FromSlash(relSkill)), 0o700); err != nil {
+			return nil, err
+		}
+		return s.skillRoot.OpenFile(filepath.FromSlash(relSkill), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	}
+	return nil, nil
+}
+
+func walkBoundedTarGz(btg *BoundedTarGz, goos, goarch string, sink *confinedExtractSink) (ArchiveInspection, error) {
 	tr := btg.Tar
 	limits := btg.Limits
 	bins := map[string]FileDigest{}
@@ -668,10 +702,20 @@ func walkBoundedTarGz(btg *BoundedTarGz, goos, goarch string) (ArchiveInspection
 		if needExecHeader {
 			headerPrefix = make([]byte, 0, execHeaderPrefixBytes)
 		}
+		outFile, err := sink.openForEntry(cleanName)
+		if err != nil {
+			return ArchiveInspection{}, err
+		}
 		var entryRead int64
 		for {
 			n, rerr := entryLim.Read(copyBuf[:])
 			if n > 0 {
+				if outFile != nil {
+					if _, werr := outFile.Write(copyBuf[:n]); werr != nil {
+						_ = outFile.Close()
+						return ArchiveInspection{}, werr
+					}
+				}
 				entryRead += int64(n)
 				_, _ = entryHasher.Write(copyBuf[:n])
 				if needExecHeader && len(headerPrefix) < execHeaderPrefixBytes {
@@ -683,7 +727,19 @@ func walkBoundedTarGz(btg *BoundedTarGz, goos, goarch string) (ArchiveInspection
 				break
 			}
 			if rerr != nil {
+				if outFile != nil {
+					_ = outFile.Close()
+				}
 				return ArchiveInspection{}, rerr
+			}
+		}
+		if outFile != nil {
+			if err := outFile.Sync(); err != nil {
+				_ = outFile.Close()
+				return ArchiveInspection{}, err
+			}
+			if err := outFile.Close(); err != nil {
+				return ArchiveInspection{}, err
 			}
 		}
 		if entryRead != hdr.Size {
@@ -854,22 +910,8 @@ func VerifyOfflineReleaseDir(opts OfflineVerifyOptions) (OfflineVerifyResult, er
 		if err != nil {
 			return OfflineVerifyResult{}, fmt.Errorf("verify archive %s: %w", target.Archive, err)
 		}
-		if insp.ArchiveDigest.Size != target.Size {
-			return OfflineVerifyResult{}, fmt.Errorf("%w: archive %s size %d does not match manifest %d", ErrDigestMismatch, target.Archive, insp.ArchiveDigest.Size, target.Size)
-		}
-		if insp.ArchiveDigest.SHA256 != target.SHA256 {
-			return OfflineVerifyResult{}, fmt.Errorf("%w: archive %s sha256 %s does not match manifest %s", ErrDigestMismatch, target.Archive, insp.ArchiveDigest.SHA256, target.SHA256)
-		}
-		expectedSkill := manifest.Skills[SkillArchivePath]
-		if insp.Skill != expectedSkill {
-			return OfflineVerifyResult{}, fmt.Errorf("%w: archive %s skill digest (%s/%d) does not match manifest (%s/%d)", ErrDigestMismatch, target.Archive, insp.Skill.SHA256, insp.Skill.Size, expectedSkill.SHA256, expectedSkill.Size)
-		}
-		for _, bin := range AllReleaseBinaries {
-			want := target.Binaries[bin]
-			got := insp.Binaries[bin]
-			if got != want {
-				return OfflineVerifyResult{}, fmt.Errorf("%w: archive %s binary %s digest (%s/%d) does not match manifest (%s/%d)", ErrDigestMismatch, target.Archive, bin, got.SHA256, got.Size, want.SHA256, want.Size)
-			}
+		if err := VerifyArchiveAgainstTarget(insp, manifest, target); err != nil {
+			return OfflineVerifyResult{}, err
 		}
 		inspections[platform] = insp
 		expectedSums[target.Archive] = target.SHA256
@@ -903,6 +945,29 @@ func VerifyOfflineReleaseDir(opts OfflineVerifyOptions) (OfflineVerifyResult, er
 		RolesVerified: rolesVerified,
 		SumsVerified:  sumsVerified,
 	}, nil
+}
+
+// VerifyArchiveAgainstTarget compares a streaming ArchiveInspection against the
+// signed manifest's expected archive, skill, and per-binary digests and sizes.
+func VerifyArchiveAgainstTarget(insp ArchiveInspection, manifest Manifest, target TargetAsset) error {
+	if insp.ArchiveDigest.Size != target.Size {
+		return fmt.Errorf("%w: archive %s size %d does not match manifest %d", ErrDigestMismatch, target.Archive, insp.ArchiveDigest.Size, target.Size)
+	}
+	if insp.ArchiveDigest.SHA256 != target.SHA256 {
+		return fmt.Errorf("%w: archive %s sha256 %s does not match manifest %s", ErrDigestMismatch, target.Archive, insp.ArchiveDigest.SHA256, target.SHA256)
+	}
+	expectedSkill := manifest.Skills[SkillArchivePath]
+	if insp.Skill != expectedSkill {
+		return fmt.Errorf("%w: archive %s skill digest (%s/%d) does not match manifest (%s/%d)", ErrDigestMismatch, target.Archive, insp.Skill.SHA256, insp.Skill.Size, expectedSkill.SHA256, expectedSkill.Size)
+	}
+	for _, bin := range AllReleaseBinaries {
+		want := target.Binaries[bin]
+		got := insp.Binaries[bin]
+		if got != want {
+			return fmt.Errorf("%w: archive %s binary %s digest (%s/%d) does not match manifest (%s/%d)", ErrDigestMismatch, target.Archive, bin, got.SHA256, got.Size, want.SHA256, want.Size)
+		}
+	}
+	return nil
 }
 
 // VerifyExactReleaseDirInventory enforces the single output-directory invariant:

@@ -130,11 +130,80 @@ separates three distinct guarantees:
    rulesets on `v*` and immutable GitHub Release settings are configured by the
    owner in Gate 2 before any production release is tagged.
 
-## Keyset lifecycle, Stage 1A CI, and incomplete release template
+## Keyset lifecycle, guarded download/staging, and Stage 1B integration boundaries
 
-- `internal/releaseverify.TrustedKeys` is intentionally empty in Stage 1A so no
-  production trust is activated before Gate 2 key setup and separate device
-  phase approval.
+- `internal/releaseverify.TrustedKeys` is intentionally empty and
+  `internal/releaseverify.DefaultToSignedReleases` is `false`
+  (`SignedReleasesActive() == false`) so no production trust or default network
+  activity is enabled before Gate 2 key setup and separate operational rollout
+  approval.
+- **Guarded fixed-version download & confined role staging (`internal/releaseverify.Client`):**
+  - Treats fixed tag URLs (`/releases/download/<tag>/<asset>`) strictly as
+    version addressing, never as proof of immutability.
+  - Constructs and retains its own validated production `*http.Transport`
+    (`TLSClientConfig.MinVersion = tls.VersionTLS12`,
+    `InsecureSkipVerify = false`, `Jar = nil`), with no exported transport or
+    `http.Client` injection surface (isolated loopback overrides are
+    package-private to tests). Enforces strict API (`api.github.com`) and asset
+    (`github.com`, `objects.githubusercontent.com`,
+    `release-assets.githubusercontent.com`) host allowlists, per-hop redirect
+    validation (max 5 hops) that strips `Authorization`/`Cookie`/`Proxy-Authorization`
+    headers, and bounded responses independent of `Content-Length`.
+  - Verifies the Ed25519 `sshsig` manifest signature FIRST, validates the
+    **entire** manifest (metadata and every declared target asset, identical to
+    offline `ValidateAllManifestTargets`) before selecting the host target,
+    rejects out-of-range SemVer numeric components (`> math.MaxInt32`) with
+    `ErrVersionOutOfRange` before any policy/advisory check, and enforces
+    SemVer anti-downgrade (`CurrentVersion` and fail-closed
+    `AntiDowngradeFloor`, overridable only via explicit `AllowDowngrade`).
+  - Downloads the tarball with a hard byte cap (`min(512 MiB, target.Size)`),
+    verifies exact tarball size and SHA-256 **before** decompression/extraction,
+    then streams through the single shared `walkBoundedTarGz` +
+    `VerifyArchiveAgainstTarget` + `VerifyEndOfStream` walker into confined
+    `os.OpenRoot` staging extracting **only** the requested role
+    (`control-plane`/`legacy-plain`: all 4 binaries + skill; `join`: `wefty`,
+    `wefty-agent` + skill — never `wefty-l1`/`wefty-l3`), validates streaming
+    4 KiB Mach-O/ELF headers and macOS `codesign --verify --strict` +
+    `TeamIdentifier` (when `apple_notarized: true`), requires the caller's
+    parent directory to already exist (never creating missing parent
+    directories), and publishes `StageDir` via kernel-atomic no-replace
+    promotion (`RenamexNp(..., RENAME_EXCL)` on darwin / `Renameat2(..., RENAME_NOREPLACE)`
+    on linux — refusing already-existing destinations, including empty
+    directories, with `ErrStageExists` and zero writes).
+  - Never executes downloaded binaries and never falls back to unsigned
+    downloads or source builds on verification failure.
+- **Read-only advisory update checks (`Client.CheckForUpdate`):**
+  - Fetches and validates the full signed manifest (all targets + signature +
+    bounded SemVer) using metadata only (zero tarball downloads, zero local
+    writes, never auto-upgrades).
+  - Classifies `disabled`, `unverified` (offline, timeout, HTTP error, bad
+    signature, invalid sibling target, out-of-range version, or empty keys —
+    never `up_to_date`), `non_release_build`, `ahead_of_latest`, `up_to_date`,
+    and `update_available`.
+- **Why CLI `cmd/wefty` wiring stops for the next PR (Slice 1B-2):**
+  - Existing `cmd/wefty` upgrade entry points (`runFleetUpgrade` in
+    `cmd/wefty/upgrade_fleet.go` and `runUpgrade` in
+    `cmd/wefty/upgrade_command.go`) currently execute
+    `retireCompletedPlainConversion`, `recoverUpgradeDrain`, and stale
+    `.upgrade-*` cleanup **before** candidate acquisition, so wiring signed
+    upgrades directly into them without transaction refactoring would allow
+    state/conversion mutation before verification completes.
+  - This PR therefore stops cleanly at the tested guarded staging and advisory
+    entry in `internal/releaseverify`, leaving `cmd/wefty` (`setup`, `upgrade`,
+    `status`, `doctor`) and `TestReleaseWorkflowNoRuntimeCmdDependency`
+    completely untouched. The next PR (Slice 1B-2) must:
+    1. Reorder `retireCompletedPlainConversion`, `recoverUpgradeDrain`, and
+       `.upgrade-*` cleanup so zero conversion/drain/filesystem state mutates
+       before `Client.DownloadAndStage` + `--version` + `--profile-preflight` +
+       `VACUUM INTO` / `--state-preflight` pass.
+    2. Persist `anti_downgrade_floor` in `setup-files.json` on refused
+       activation rollback while clearing `installed_version`.
+    3. Wire explicit opt-in `wefty upgrade --release` / `--version TAG` /
+       `--check` (preserving zero automatic network on normal commands while
+       `SignedReleasesActive()` is false).
+  - Fresh-install bootstrap (`install.sh` independently authenticating `wefty`
+    via `ssh-keygen -Y verify` + exact SHA-256 before execution), Gate 2 trust
+    anchor provisioning, and operational rollout remain separate stages.
 - `.github/workflows/release-validate.yml` runs on PRs and `main` with strictly
   `permissions: { contents: read }`, `persist-credentials: false`,
   `go-version-file: go.mod`, 40-hex SHA-pinned actions, zero secrets, zero

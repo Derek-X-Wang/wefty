@@ -433,3 +433,63 @@ func TestRunAssemblePublishesAtomicallyAndRefusesOccupiedDest(t *testing.T) {
 		t.Fatalf("want ErrOutputExists on occupied destination, got %v", err)
 	}
 }
+
+func TestRunAssembleAndVerifyAllNumericSHAPrefixTestTag(t *testing.T) {
+	repoDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repoDir, "go.mod"), []byte("module example.com/test\n\ngo 1.27.4\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a commit whose 12-char short SHA is all decimal digits (> math.MaxInt32).
+	commitSHA := "123456789012" + strings.Repeat("0", 28)
+	tag := "v0.0.0-test.g" + commitSHA[:12]
+
+	archivesDir := t.TempDir()
+	for _, platform := range releaseverify.SupportedPlatforms {
+		goos, goarch, _ := strings.Cut(platform, "/")
+		archBytes, _ := buildSyntheticPlatformArchive(t, goos, goarch)
+		if err := os.WriteFile(filepath.Join(archivesDir, releaseverify.ArchiveName(tag, goos, goarch)), archBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	outDir := filepath.Join(t.TempDir(), "assembled")
+	outJSON, err := captureStdout(t, func() error {
+		return runAssemble([]string{
+			"--repo-root", repoDir,
+			"--tag", tag,
+			"--commit", commitSHA,
+			"--archives-dir", archivesDir,
+			"--out-dir", outDir,
+			"--ephemeral-test-key",
+			"--test-only",
+			"--require-full-matrix",
+		})
+	})
+	if err != nil {
+		t.Fatalf("runAssemble with alphanumeric-prefixed numeric SHA tag %q failed: %v", tag, err)
+	}
+
+	var meta struct {
+		KeyID     string `json:"key_id"`
+		PublicKey string `json:"public_key"`
+	}
+	if err := json.Unmarshal([]byte(outJSON), &meta); err != nil {
+		t.Fatal(err)
+	}
+	pubPath := filepath.Join(t.TempDir(), "ephemeral.pub")
+	if err := os.WriteFile(pubPath, []byte(meta.PublicKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := captureStdout(t, func() error {
+		return runVerify([]string{
+			"--dir", outDir,
+			"--tag", tag,
+			"--public-key-file", pubPath,
+			"--key-id", meta.KeyID,
+			"--allow-test-only",
+			"--require-full-matrix",
+		})
+	}); err != nil {
+		t.Fatalf("runVerify with alphanumeric-prefixed numeric SHA tag %q failed: %v", tag, err)
+	}
+}

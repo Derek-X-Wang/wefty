@@ -62,7 +62,7 @@ jobs:
         run: |
           set -euo pipefail
           short_sha="$(printf '%s' "$COMMIT_SHA" | cut -c1-12)"
-          tag="v0.0.0-test.${short_sha}"
+          tag="v0.0.0-test.g${short_sha}"
           out_dir1="${RUNNER_TEMP}/release-archives"
           out_dir2="${RUNNER_TEMP}/release-archives-repro"
           cache1="${RUNNER_TEMP}/gocache-1"
@@ -141,7 +141,7 @@ jobs:
         run: |
           set -euo pipefail
           short_sha="$(printf '%s' "$COMMIT_SHA" | cut -c1-12)"
-          tag="v0.0.0-test.${short_sha}"
+          tag="v0.0.0-test.g${short_sha}"
           out_dir="${RUNNER_TEMP}/assembled"
           ssh-keygen -q -t ed25519 -N "" -f "${RUNNER_TEMP}/ephemeral_test_key"
           go run ./scripts/release-tool assemble \

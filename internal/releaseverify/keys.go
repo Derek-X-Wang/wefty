@@ -51,10 +51,25 @@ type TrustedKey struct {
 
 // TrustedKeys is the compiled-in production release signing keyset.
 //
-// In the secretless packaging/offline-verification stage, this keyset is
-// intentionally empty so no production release trust is activated until the
-// owner performs Gate 2 key setup and separate device-phase approval.
+// In the secretless source/verification stages, this keyset is intentionally
+// empty so no production release trust is activated until the owner performs
+// Gate 2 key setup and separate operational rollout approval.
 var TrustedKeys []TrustedKey
+
+// DefaultToSignedReleases explicitly controls whether future device upgrade and
+// automatic status/doctor checks default to signed GitHub Releases.
+//
+// It is intentionally decoupled from TrustedKeys so Gate 2 can embed real
+// signing public keys before Gate 3/4 publish and verify the first stable
+// release. Real default activation requires separate owner approval flipping
+// this flag to true after a verified stable release exists.
+var DefaultToSignedReleases = false
+
+// SignedReleasesActive reports whether default signed-release rollout is both
+// explicitly activated and backed by at least one compiled-in production key.
+func SignedReleasesActive() bool {
+	return DefaultToSignedReleases && len(TrustedKeys) > 0
+}
 
 // ErrNoTrustedKeys is returned when a verifier has no configured public keys.
 var ErrNoTrustedKeys = errors.New("no trusted release signing keys are configured")

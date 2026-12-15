@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
 	"sort"
 	"strconv"
@@ -32,6 +33,10 @@ const (
 	SHA256SumsFilename = "SHA256SUMS"
 	// SkillArchivePath is the canonical skill file path inside release tarballs.
 	SkillArchivePath = "skills/wefty/SKILL.md"
+	// MaxSemVerComponent is the maximum supported numeric SemVer component value.
+	// Bounding to math.MaxInt32 guarantees overflow-free parsing and comparison
+	// across all supported architectures.
+	MaxSemVerComponent = math.MaxInt32
 )
 
 // AllReleaseBinaries are the 4 executables bundled in every platform release archive.
@@ -113,32 +118,79 @@ func ParseReleaseTag(tag string) (SemVer, string, error) {
 
 func parseReleaseTag(tag string, allowTestTag bool) (SemVer, string, error) {
 	if m := stableTagPattern.FindStringSubmatch(tag); m != nil {
+		major, err := parseSemVerComponent(m[1])
+		if err != nil {
+			return SemVer{}, "", err
+		}
+		minor, err := parseSemVerComponent(m[2])
+		if err != nil {
+			return SemVer{}, "", err
+		}
+		patch, err := parseSemVerComponent(m[3])
+		if err != nil {
+			return SemVer{}, "", err
+		}
 		return SemVer{
-			Major: mustAtoi(m[1]),
-			Minor: mustAtoi(m[2]),
-			Patch: mustAtoi(m[3]),
+			Major: major,
+			Minor: minor,
+			Patch: patch,
 		}, "stable", nil
 	}
 	if m := prereleaseTagPattern.FindStringSubmatch(tag); m != nil {
+		major, err := parseSemVerComponent(m[1])
+		if err != nil {
+			return SemVer{}, "", err
+		}
+		minor, err := parseSemVerComponent(m[2])
+		if err != nil {
+			return SemVer{}, "", err
+		}
+		patch, err := parseSemVerComponent(m[3])
+		if err != nil {
+			return SemVer{}, "", err
+		}
+		preNum, err := parseSemVerComponent(m[5])
+		if err != nil {
+			return SemVer{}, "", err
+		}
 		return SemVer{
-			Major:      mustAtoi(m[1]),
-			Minor:      mustAtoi(m[2]),
-			Patch:      mustAtoi(m[3]),
+			Major:      major,
+			Minor:      minor,
+			Patch:      patch,
 			Prerelease: m[4],
-			PreNum:     mustAtoi(m[5]),
+			PreNum:     preNum,
 			PreRaw:     m[4] + "." + m[5],
 		}, "prerelease", nil
 	}
 	if allowTestTag {
 		if m := testTagPattern.FindStringSubmatch(tag); m != nil {
+			major, err := parseSemVerComponent(m[1])
+			if err != nil {
+				return SemVer{}, "", err
+			}
+			minor, err := parseSemVerComponent(m[2])
+			if err != nil {
+				return SemVer{}, "", err
+			}
+			patch, err := parseSemVerComponent(m[3])
+			if err != nil {
+				return SemVer{}, "", err
+			}
 			suffix := strings.TrimPrefix(tag[strings.Index(tag, "-test.")+1:], "test.")
-			num, _ := strconv.Atoi(suffix)
+			preNum := -1
+			if isAllDigits(suffix) {
+				num, err := parseSemVerComponent(suffix)
+				if err != nil {
+					return SemVer{}, "", err
+				}
+				preNum = num
+			}
 			return SemVer{
-				Major:      mustAtoi(m[1]),
-				Minor:      mustAtoi(m[2]),
-				Patch:      mustAtoi(m[3]),
+				Major:      major,
+				Minor:      minor,
+				Patch:      patch,
 				Prerelease: "test",
-				PreNum:     num,
+				PreNum:     preNum,
 				PreRaw:     "test." + suffix,
 			}, "prerelease", nil
 		}
@@ -146,9 +198,24 @@ func parseReleaseTag(tag string, allowTestTag bool) (SemVer, string, error) {
 	return SemVer{}, "", fmt.Errorf("%w: invalid release tag %q (expected vX.Y.Z or vX.Y.Z-(alpha|beta|rc).N)", ErrManifestInvalid, tag)
 }
 
-func mustAtoi(s string) int {
-	n, _ := strconv.Atoi(s)
-	return n
+func parseSemVerComponent(s string) (int, error) {
+	v, err := strconv.ParseInt(s, 10, 32)
+	if err != nil || v < 0 || v > MaxSemVerComponent {
+		return 0, fmt.Errorf("%w: %w: component %q exceeds maximum %d", ErrManifestInvalid, ErrVersionOutOfRange, s, MaxSemVerComponent)
+	}
+	return int(v), nil
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // CompareSemVer compares two valid SemVer values per SemVer 2.0.0 precedence.
@@ -175,8 +242,17 @@ func CompareSemVer(a, b SemVer) int {
 	if a.Prerelease != b.Prerelease {
 		return cmpInt(prereleaseRank(a.Prerelease), prereleaseRank(b.Prerelease))
 	}
-	if a.PreNum != b.PreNum {
-		return cmpInt(a.PreNum, b.PreNum)
+	if a.PreNum >= 0 && b.PreNum >= 0 {
+		if a.PreNum != b.PreNum {
+			return cmpInt(a.PreNum, b.PreNum)
+		}
+		return strings.Compare(a.PreRaw, b.PreRaw)
+	}
+	if a.PreNum >= 0 && b.PreNum < 0 {
+		return -1 // SemVer 2.0.0: numeric identifiers have lower precedence than non-numeric
+	}
+	if a.PreNum < 0 && b.PreNum >= 0 {
+		return 1
 	}
 	return strings.Compare(a.PreRaw, b.PreRaw)
 }
@@ -267,8 +343,13 @@ type ManifestValidationOptions struct {
 	DownloadBaseURL string
 	RequireStable   bool
 	AllowTestOnly   bool
-	GOOS            string
-	GOARCH          string
+	// CurrentVersion and AntiDowngradeFloor, when valid release tags, enforce
+	// SemVer anti-rollback unless AllowDowngrade is explicitly true.
+	CurrentVersion     string
+	AntiDowngradeFloor string
+	AllowDowngrade     bool
+	GOOS               string
+	GOARCH             string
 }
 
 // ValidateManifestMetadata validates all manifest-level schema, identity,
@@ -295,7 +376,7 @@ func ValidateManifestMetadata(m Manifest, opts ManifestValidationOptions) error 
 	if m.Tag != opts.ExpectedTag || m.Version != opts.ExpectedTag {
 		return fmt.Errorf("%w: release manifest tag/version (%q/%q) does not match requested tag %q", ErrManifestInvalid, m.Tag, m.Version, opts.ExpectedTag)
 	}
-	_, expectedChannel, err := parseReleaseTag(m.Tag, opts.AllowTestOnly)
+	parsedVer, expectedChannel, err := parseReleaseTag(m.Tag, opts.AllowTestOnly)
 	if err != nil {
 		return err
 	}
@@ -310,6 +391,30 @@ func ValidateManifestMetadata(m Manifest, opts ManifestValidationOptions) error 
 	}
 	if !IsValidKeyID(m.KeyID) {
 		return fmt.Errorf("%w: release manifest key_id %q is invalid", ErrManifestInvalid, m.KeyID)
+	}
+	if !opts.AllowDowngrade {
+		if opts.CurrentVersion != "" {
+			curVer, _, err := parseReleaseTag(opts.CurrentVersion, opts.AllowTestOnly)
+			if err != nil {
+				if errors.Is(err, ErrVersionOutOfRange) {
+					return fmt.Errorf("installed version %q: %w", opts.CurrentVersion, err)
+				}
+			} else if CompareSemVer(parsedVer, curVer) < 0 {
+				return fmt.Errorf("%w: installed version %s is newer than %s", ErrDowngradeRefused, opts.CurrentVersion, m.Version)
+			}
+		}
+		if opts.AntiDowngradeFloor != "" {
+			floorVer, _, err := parseReleaseTag(opts.AntiDowngradeFloor, opts.AllowTestOnly)
+			if err != nil {
+				return fmt.Errorf("%w: invalid anti-downgrade floor %q: %v", ErrManifestInvalid, opts.AntiDowngradeFloor, err)
+			}
+			if CompareSemVer(parsedVer, floorVer) < 0 {
+				return fmt.Errorf("%w: anti-downgrade floor %s is newer than %s", ErrDowngradeRefused, opts.AntiDowngradeFloor, m.Version)
+			}
+		}
+	}
+	if len(m.Skills) != 1 {
+		return fmt.Errorf("%w: release manifest must contain only skill entry %q (got %d)", ErrManifestInvalid, SkillArchivePath, len(m.Skills))
 	}
 	skillDigest, ok := m.Skills[SkillArchivePath]
 	if !ok {
@@ -359,10 +464,11 @@ func ValidateAllManifestTargets(m Manifest, opts ManifestValidationOptions) erro
 	return nil
 }
 
-// ValidateManifest checks all semantic invariants on a manifest whose signature
-// has already been verified, and returns the validated target asset for opts.GOOS/opts.GOARCH.
+// ValidateManifest checks all semantic invariants on the entire manifest
+// (metadata plus every target asset, matching offline verification) before
+// selecting and returning the validated target asset for opts.GOOS/opts.GOARCH.
 func ValidateManifest(m Manifest, opts ManifestValidationOptions) (TargetAsset, error) {
-	if err := ValidateManifestMetadata(m, opts); err != nil {
+	if err := ValidateAllManifestTargets(m, opts); err != nil {
 		return TargetAsset{}, err
 	}
 	if !IsSupportedPlatform(opts.GOOS, opts.GOARCH) {
@@ -372,9 +478,6 @@ func ValidateManifest(m Manifest, opts ManifestValidationOptions) (TargetAsset, 
 	target, ok := m.Targets[targetKey]
 	if !ok {
 		return TargetAsset{}, fmt.Errorf("%w: release manifest does not contain target %q", ErrManifestInvalid, targetKey)
-	}
-	if err := validateTargetAsset(m, opts.GOOS, opts.GOARCH, target, opts.DownloadBaseURL); err != nil {
-		return TargetAsset{}, err
 	}
 	return target, nil
 }
@@ -404,6 +507,9 @@ func validateTargetAsset(m Manifest, goos, goarch string, target TargetAsset, do
 	}
 	if target.AppleNotarized && goos == "darwin" && strings.TrimSpace(target.AppleTeamID) == "" {
 		return fmt.Errorf("%w: apple_notarized darwin target must specify apple_team_id", ErrManifestInvalid)
+	}
+	if len(target.Binaries) != len(AllReleaseBinaries) {
+		return fmt.Errorf("%w: release manifest target %s must declare exactly %d binaries (got %d)", ErrManifestInvalid, targetKey, len(AllReleaseBinaries), len(target.Binaries))
 	}
 	for _, bin := range AllReleaseBinaries {
 		d, exists := target.Binaries[bin]
