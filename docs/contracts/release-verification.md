@@ -185,25 +185,31 @@ separates three distinct guarantees:
     built on `internal/releaseverify.DefaultClient()` without exposing a signed
     apply flag or modifying existing bare (`wefty upgrade`) / pinned
     (`wefty upgrade --commit SHA`) source upgrades.
-  - Uses ephemeral owned scratch strictly outside `$HOME` and `paths.data`
-    (`os.MkdirTemp("", "wefty-.upgrade-check-*")`), removing it on both success
-    and failure. Never creates installation locks, never deletes old `.upgrade-*`
-    scratch, and never touches services, claims, live SQLite databases,
-    settings, `setup-files.json`, `upgrade-drain.json`, `upgrade-rolling.json`,
-    or `plain-conversion.json`.
+  - Canonically resolves `os.TempDir()` and installed home/data/config/bin/
+    launchAgents boundaries (following symlinks/aliases) and refuses unsafe
+    containment before creating ephemeral scratch (`wefty-.upgrade-check-*`).
+    Removes ephemeral scratch on both success and failure, failing truthfully
+    (`cleanup_failed` / joined error) if cleanup fails rather than reporting a
+    passed check. Never creates installation locks, never deletes old
+    `.upgrade-*` scratch, never opens live SQLite databases or sidecars, and
+    never touches services, claims, settings, `setup-files.json`,
+    `upgrade-drain.json`, `upgrade-rolling.json`, or `plain-conversion.json`.
   - Reads `setup-files.json` fail-closed (regular file, `<= 1 MiB`, strict JSON
     rejecting exact and case-folded duplicate keys and unknown fields,
     `version == 1`, preserving valid legacy v1 receipts with omitted optional
     fields), verifies signature/archive/role staging via `#1746`'s shared
     verifier, verifies binary digests and `--version`, runs read-only
-    `--profile-preflight` (plain and fleet roles), runs `--state-preflight`
-    against safe `VACUUM INTO` copies of `l1.sqlite`/`l3.sqlite` (N/A on
-    `join`), and validates `skills/wefty/SKILL.md` confined via `os.OpenRoot`.
+    `--profile-preflight` (verified in `internal/serviceplan/preflight.go` to
+    read only `paths.profile` without opening SQLite or network listeners),
+    validates `skills/wefty/SKILL.md` confined via `os.OpenRoot`, and explicitly
+    marks SQLite state compatibility as `state_preflight_deferred: true`
+    (deferred to the separate apply stage because even `mode=ro` SQLite WAL
+    opens can create or mutate `-shm` sidecar files).
   - Reports clear pass/refusal in both text and `--json` formats and explicitly
     distinguishes verification from configured production trust
     (`trust_configured: false`, `trust_source: "unconfigured_production"` until
     Gate 2 real trust anchors + rollout activation; temporary test keys are
-    available only through an internal test seam).
+    available only through an internal `injected_test_seam`).
 - **Follow-up Stage 1B-3 signed apply invariants (captured for separate PR; NOT coded here):**
   - Prior additive commits on `brain/wefty-1726-upgrade-wiring` (`9edd50ef`,
     `7d56032c`, `363d9ce8`) remain preserved in branch history as design input

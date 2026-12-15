@@ -10,21 +10,23 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Derek-X-Wang/wefty/internal/connprofile"
 	"github.com/Derek-X-Wang/wefty/internal/releaseverify"
 	"github.com/Derek-X-Wang/wefty/internal/serviceplan"
-	"github.com/Derek-X-Wang/wefty/internal/upgradestate"
 )
 
-// snapshotTree captures every path, file mode, and SHA-256 content digest under
-// root so read-only tests prove zero mutation across $HOME (no locks, no stale
-// scratch deletions, no receipt/drain/conversion/DB/binary changes).
+// snapshotTree captures EVERY path, file mode, and SHA-256 content digest under
+// root with ZERO exclusions (including .sqlite, .sqlite-wal, and .sqlite-shm)
+// so read-only tests prove zero mutation anywhere inside $HOME.
 func snapshotTree(t *testing.T, root string) map[string]string {
 	t.Helper()
 	snap := map[string]string{}
@@ -39,13 +41,6 @@ func snapshotTree(t *testing.T, root string) map[string]string {
 		info, err := os.Lstat(p)
 		if err != nil {
 			return err
-		}
-		// SQLite WAL mode refreshes the transient .sqlite-shm shared-memory index
-		// even on mode=ro reads; every other file (including .sqlite and .sqlite-wal,
-		// receipts, drains, conversions, binaries, plists, and stale scratch) is
-		// hashed byte-for-byte.
-		if strings.HasSuffix(rel, ".sqlite-shm") {
-			return nil
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			target, _ := os.Readlink(p)
@@ -222,7 +217,6 @@ func TestSignedReleaseCheckUnconfiguredProductionTrustRefusesReadOnly(t *testing
 		t.Run(name, func(t *testing.T) {
 			f := makeFixture(t)
 			paths, _ := resolveSetupPaths(f.home)
-			// Plant stale scratch and a drain marker to prove read-only check never touches them.
 			if err := os.Mkdir(filepath.Join(paths.data, ".upgrade-stale"), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -239,7 +233,7 @@ func TestSignedReleaseCheckUnconfiguredProductionTrustRefusesReadOnly(t *testing
 			if rep.Status != "refused" || rep.RefusalCode != "trust_not_configured" || rep.TrustConfigured || rep.TrustSource != "unconfigured_production" {
 				t.Fatalf("unexpected refusal report: %+v", rep)
 			}
-			if rep.Role != wantRole || !rep.Checks.ReceiptValid || rep.Checks.SignatureAndStage {
+			if rep.Role != wantRole || !rep.Checks.ReceiptValid || rep.Checks.SignatureAndStage || !rep.Checks.StatePreflightDeferred {
 				t.Fatalf("unexpected check progress: %+v", rep)
 			}
 			if slices.Contains(f.events, "build") || f.observeCalls != 0 {
@@ -254,10 +248,19 @@ func TestSignedReleaseCheckUnconfiguredProductionTrustRefusesReadOnly(t *testing
 	run(t, "fleet_join", func(t *testing.T) *upgradeFixture { return newFleetUpgradeFixture(t, serviceplan.Join) }, "join")
 }
 
-func TestSignedReleaseCheckFullPreflightAndZeroMutationAcrossAllRoles(t *testing.T) {
-	run := func(t *testing.T, name string, makeFixture func(t *testing.T) *upgradeFixture, wantRole string, expectStateDB bool) {
+func TestSignedReleaseCheckFullPreflightAndZeroMutationWithLiveAndClosedWALDBs(t *testing.T) {
+	run := func(t *testing.T, name string, makeFixture func(t *testing.T) *upgradeFixture, wantRole string, closeDBs bool) {
 		t.Run(name, func(t *testing.T) {
 			f := makeFixture(t)
+			if closeDBs {
+				// Close synthetic WAL DBs so any SQLite open would create/mutate -shm sidecars.
+				for _, db := range f.databases {
+					if err := db.Close(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				f.databases = nil
+			}
 			paths, _ := resolveSetupPaths(f.home)
 			if err := os.Mkdir(filepath.Join(paths.data, ".upgrade-stale"), 0o700); err != nil {
 				t.Fatal(err)
@@ -266,7 +269,6 @@ func TestSignedReleaseCheckFullPreflightAndZeroMutationAcrossAllRoles(t *testing
 				t.Fatal(err)
 			}
 			if wantRole == "join" {
-				// Seed an authentic completed plain-conversion record; read-only check must NOT retire or mutate it.
 				profile, receipt, err := readFleetUpgradeInstall(paths, serviceplan.Join)
 				if err != nil {
 					t.Fatal(err)
@@ -306,16 +308,7 @@ func TestSignedReleaseCheckFullPreflightAndZeroMutationAcrossAllRoles(t *testing
 					t.Fatal(err)
 				}
 			}
-			var beforeDBs []string
-			if expectStateDB {
-				for _, dbName := range []string{"l1.sqlite", "l3.sqlite"} {
-					fp, err := upgradestate.Fingerprint(t.Context(), filepath.Join(paths.data, dbName))
-					if err != nil {
-						t.Fatal(err)
-					}
-					beforeDBs = append(beforeDBs, fp)
-				}
-			}
+			// Zero-exclusion snapshot of the entire $HOME tree (including .sqlite, -wal, -shm).
 			beforeTree := snapshotTree(t, f.home)
 
 			var gotReq releaseverify.StageRequest
@@ -329,22 +322,15 @@ func TestSignedReleaseCheckFullPreflightAndZeroMutationAcrossAllRoles(t *testing
 			if err != nil {
 				t.Fatalf("runSignedReleaseCheck(%s) failed: %v (rep=%+v)", name, err, rep)
 			}
-			if rep.Status != "passed" || rep.Mode != "read_only_check" || rep.TrustConfigured || rep.TrustSource != "test_seam" {
+			if rep.Status != "passed" || rep.Mode != "read_only_check" || rep.TrustConfigured || rep.TrustSource != "injected_test_seam" {
 				t.Fatalf("unexpected pass report: %+v", rep)
 			}
 			if rep.Role != wantRole || gotReq.Role != wantRole || rep.CandidateVersion != "v0.2.0" || rep.SigningKeyID != "wefty-test-2026" {
 				t.Fatalf("unexpected identity/role: rep=%+v req=%+v", rep, gotReq)
 			}
-			if !rep.Checks.ReceiptValid || !rep.Checks.SignatureAndStage || !rep.Checks.BinaryVersionMatch || !rep.Checks.ProfilePreflight || !rep.Checks.SkillsValidated {
-				t.Fatalf("expected all core checks true: %+v", rep.Checks)
+			if !rep.Checks.ReceiptValid || !rep.Checks.SignatureAndStage || !rep.Checks.BinaryVersionMatch || !rep.Checks.ProfilePreflight || !rep.Checks.StatePreflightDeferred || !rep.Checks.SkillsValidated {
+				t.Fatalf("expected all read-only checks true and state deferred: %+v", rep.Checks)
 			}
-			if expectStateDB && (!rep.Checks.StatePreflight || rep.Checks.StatePreflightNA) {
-				t.Fatalf("expected StatePreflight=true for %s: %+v", name, rep.Checks)
-			}
-			if !expectStateDB && (rep.Checks.StatePreflight || !rep.Checks.StatePreflightNA) {
-				t.Fatalf("expected StatePreflightNA=true for %s: %+v", name, rep.Checks)
-			}
-			// Ephemeral scratch must live outside $HOME and be removed after success.
 			if strings.HasPrefix(usedStageDir, f.home) {
 				t.Fatalf("ephemeral scratch must stay outside $HOME: %s", usedStageDir)
 			}
@@ -354,21 +340,121 @@ func TestSignedReleaseCheckFullPreflightAndZeroMutationAcrossAllRoles(t *testing
 			if f.observeCalls != 0 || slices.Contains(f.events, "build") {
 				t.Fatalf("read-only check must not observe/mutate live node or run source build")
 			}
-			if expectStateDB {
-				for i, dbName := range []string{"l1.sqlite", "l3.sqlite"} {
-					fp, err := upgradestate.Fingerprint(t.Context(), filepath.Join(paths.data, dbName))
-					if err != nil || fp != beforeDBs[i] {
-						t.Fatalf("live DB %s fingerprint changed during read-only check", dbName)
-					}
-				}
-			}
+			// Assert literally zero bytes changed anywhere in $HOME (including SQLite -shm sidecars).
 			assertTreeUnchanged(t, f.home, beforeTree)
 		})
 	}
 
-	run(t, "plain_mac", newUpgradeFixture, "legacy-plain", true)
-	run(t, "fleet_control_plane", func(t *testing.T) *upgradeFixture { return newFleetUpgradeFixture(t, serviceplan.ControlPlane) }, "control-plane", true)
-	run(t, "fleet_join", func(t *testing.T) *upgradeFixture { return newFleetUpgradeFixture(t, serviceplan.Join) }, "join", false)
+	run(t, "plain_mac_live_wal", newUpgradeFixture, "legacy-plain", false)
+	run(t, "plain_mac_closed_wal", newUpgradeFixture, "legacy-plain", true)
+	run(t, "fleet_control_plane_closed_wal", func(t *testing.T) *upgradeFixture { return newFleetUpgradeFixture(t, serviceplan.ControlPlane) }, "control-plane", true)
+	run(t, "fleet_join", func(t *testing.T) *upgradeFixture { return newFleetUpgradeFixture(t, serviceplan.Join) }, "join", true)
+}
+
+func TestSignedReleaseCheckUnsafeTMPDIRAndCleanupErrors(t *testing.T) {
+	t.Run("tmpdir_symlink_into_home_refused_before_mkdir", func(t *testing.T) {
+		f := newUpgradeFixture(t)
+		before := snapshotTree(t, f.home)
+		linkDir := filepath.Join(t.TempDir(), "tmp-link-home")
+		if err := os.Symlink(f.home, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMPDIR", linkDir)
+
+		stagedCalled := false
+		host := f.host
+		opCopy := *host.upgrade
+		opCopy.stageReleaseCheck = func(_ context.Context, _ releaseverify.StageRequest) (releaseverify.StagedRelease, error) {
+			stagedCalled = true
+			return releaseverify.StagedRelease{}, errors.New("should not be reached")
+		}
+		host.upgrade = &opCopy
+
+		rep, err := runSignedReleaseCheck(t.Context(), host, "v0.2.0")
+		if err == nil || rep.Status != "refused" || rep.RefusalCode != "scratch_unsafe" || stagedCalled {
+			t.Fatalf("expected scratch_unsafe refusal before mkdir/staging, got rep=%+v err=%v staged=%v", rep, err, stagedCalled)
+		}
+		assertTreeUnchanged(t, f.home, before)
+	})
+
+	t.Run("tmpdir_symlink_into_data_dir_refused_before_mkdir", func(t *testing.T) {
+		f := newUpgradeFixture(t)
+		paths, _ := resolveSetupPaths(f.home)
+		before := snapshotTree(t, f.home)
+		linkDir := filepath.Join(t.TempDir(), "tmp-link-data")
+		if err := os.Symlink(paths.data, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMPDIR", linkDir)
+
+		rep, err := runSignedReleaseCheck(t.Context(), f.host, "v0.2.0")
+		if err == nil || rep.Status != "refused" || rep.RefusalCode != "scratch_unsafe" {
+			t.Fatalf("expected scratch_unsafe refusal for TMPDIR->data, got rep=%+v err=%v", rep, err)
+		}
+		assertTreeUnchanged(t, f.home, before)
+	})
+
+	t.Run("nonexistent_tmpdir_refused_before_mkdir", func(t *testing.T) {
+		f := newUpgradeFixture(t)
+		before := snapshotTree(t, f.home)
+		t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing-tmpdir"))
+
+		rep, err := runSignedReleaseCheck(t.Context(), f.host, "v0.2.0")
+		if err == nil || rep.Status != "refused" || rep.RefusalCode != "scratch_unsafe" {
+			t.Fatalf("expected scratch_unsafe refusal for missing TMPDIR, got rep=%+v err=%v", rep, err)
+		}
+		assertTreeUnchanged(t, f.home, before)
+	})
+
+	t.Run("cleanup_error_after_passing_checks_fails_truthfully", func(t *testing.T) {
+		f := newUpgradeFixture(t)
+		var scratchDir string
+		host := f.host
+		opCopy := *host.upgrade
+		opCopy.stageReleaseCheck = fakeReadOnlyStageSeam(t, "v0.2.0", nil, &scratchDir)
+		opCopy.removeCheckScratch = func(dir string) error {
+			// Actually remove after test cleanup, while injecting a deterministic cleanup error.
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			return errors.New("injected scratch removal failure")
+		}
+		host.upgrade = &opCopy
+
+		rep, err := runSignedReleaseCheck(t.Context(), host, "v0.2.0")
+		if err == nil || !strings.Contains(err.Error(), "injected scratch removal failure") {
+			t.Fatalf("expected cleanup error, got err=%v", err)
+		}
+		if rep.Status != "refused" || rep.RefusalCode != "cleanup_failed" || !strings.Contains(rep.RefusalReason, "injected scratch removal failure") {
+			t.Fatalf("cleanup failure must not leave passed report, got %+v", rep)
+		}
+	})
+
+	t.Run("cleanup_error_after_check_refusal_preserves_both_diagnostics", func(t *testing.T) {
+		f := newUpgradeFixture(t)
+		host := f.host
+		opCopy := *host.upgrade
+		base := fakeReadOnlyStageSeam(t, "v0.2.0", nil, nil)
+		opCopy.stageReleaseCheck = func(ctx context.Context, req releaseverify.StageRequest) (releaseverify.StagedRelease, error) {
+			staged, err := base(ctx, req)
+			if err != nil {
+				return staged, err
+			}
+			_ = os.Remove(filepath.Join(staged.SkillsDir, "wefty", "SKILL.md"))
+			return staged, nil
+		}
+		opCopy.removeCheckScratch = func(dir string) error {
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			return errors.New("injected cleanup failure")
+		}
+		host.upgrade = &opCopy
+
+		rep, err := runSignedReleaseCheck(t.Context(), host, "v0.2.0")
+		if err == nil || !strings.Contains(err.Error(), "SKILL.md") || !strings.Contains(err.Error(), "injected cleanup failure") {
+			t.Fatalf("expected both original diagnostic and cleanup error, got err=%v", err)
+		}
+		if rep.Status != "refused" || rep.RefusalCode != "skills_invalid" || !strings.Contains(rep.RefusalReason, "injected cleanup failure") {
+			t.Fatalf("expected skills_invalid preserved with cleanup reason appended, got %+v", rep)
+		}
+	})
 }
 
 func TestSignedReleaseCheckRefusalPathsAndScratchCleanup(t *testing.T) {
@@ -402,14 +488,6 @@ func TestSignedReleaseCheckRefusalPathsAndScratchCleanup(t *testing.T) {
 			mutate: func(t *testing.T, _ *upgradeFixture, staged releaseverify.StagedRelease) error {
 				bad := "#!/bin/sh\nif [ \"$1\" = \"--profile-preflight\" ]; then exit 2; fi\necho v0.2.0\n"
 				return os.WriteFile(filepath.Join(staged.BinariesDir, "wefty-agent"), []byte(bad), 0o755)
-			},
-		},
-		{
-			name:     "state_preflight_failed",
-			wantCode: "state_preflight_failed",
-			mutate: func(t *testing.T, f *upgradeFixture, _ releaseverify.StagedRelease) error {
-				f.failure = "preflight-wefty-l1"
-				return nil
 			},
 		},
 		{
@@ -572,29 +650,133 @@ func TestSignedReleaseCheckStrictReceiptValidationAndLegacyAndSource(t *testing.
 }
 
 // TestOwnerTryOutLocalSignedReleaseCheckReport demonstrates an isolated,
-// zero-install, zero-credential local command try-out showing both the
-// unconfigured-production refusal report and a passing test-seam preflight
-// report (in both human text and --json modes) with verified zero mutation.
+// zero-install, zero-credential local command try-out showing:
+//  1. Real unconfigured-production refusal (source: unconfigured_production).
+//  2. Real ephemeral Ed25519 OpenSSH signature verification via releaseverify.VerifySSHSig
+//     and releaseverify.ValidateManifest inside the internal test seam (honestly
+//     labeled trust_configured: false, source: injected_test_seam), with zero
+//     mutation across the entire $HOME tree (zero snapshot exclusions).
 func TestOwnerTryOutLocalSignedReleaseCheckReport(t *testing.T) {
+	sshKeygen, err := exec.LookPath("ssh-keygen")
+	if err != nil {
+		t.Skip("ssh-keygen not installed")
+	}
 	f := newUpgradeFixture(t)
+	for _, db := range f.databases {
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.databases = nil
 	before := snapshotTree(t, f.home)
 
 	// 1. Production unconfigured-trust try-out (human text): fails closed clearly.
 	var prodOut bytes.Buffer
-	err := executeReleaseCheckWithHost(t.Context(), f.host, "v0.2.0", globalOptions{}, &prodOut)
+	err = executeReleaseCheckWithHost(t.Context(), f.host, "v0.2.0", globalOptions{}, &prodOut)
 	if !errors.Is(err, releaseverify.ErrNoTrustedKeys) {
 		t.Fatalf("expected ErrNoTrustedKeys in unconfigured production mode, got %v", err)
 	}
 	if !strings.Contains(prodOut.String(), "Production trust configured: false (source: unconfigured_production)") ||
-		!strings.Contains(prodOut.String(), "Refusal [trust_not_configured]") {
+		!strings.Contains(prodOut.String(), "Refusal [trust_not_configured]") ||
+		!strings.Contains(prodOut.String(), "state_preflight=deferred_to_apply") {
 		t.Fatalf("unexpected production refusal output:\n%s", prodOut.String())
 	}
 	t.Logf("--- Production unconfigured-trust refusal report ---\n%s", prodOut.String())
 
-	// 2. Test-seam verification + full preflight try-out (human text + JSON): passes read-only.
+	// 2. Real ephemeral OpenSSH Ed25519 signature + manifest validation inside the
+	//    internal test seam (distinguished honestly from configured production trust).
+	keyDir := t.TempDir()
+	keyPath := filepath.Join(keyDir, "ephemeral_ed25519")
+	if out, err := exec.CommandContext(t.Context(), sshKeygen, "-q", "-t", "ed25519", "-N", "", "-f", keyPath).CombinedOutput(); err != nil {
+		t.Fatalf("ssh-keygen keygen failed: %v: %s", err, out)
+	}
+	pubRaw, err := os.ReadFile(keyPath + ".pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ephemeralKey := releaseverify.TrustedKey{
+		ID:        "wefty-ephemeral-demo",
+		PublicKey: strings.TrimSpace(string(pubRaw)),
+		Status:    releaseverify.KeyActive,
+		Role:      releaseverify.KeyRoleRelease,
+	}
+
+	platformKey := runtime.GOOS + "/" + runtime.GOARCH
+	archiveName := releaseverify.ArchiveName("v0.2.0", runtime.GOOS, runtime.GOARCH)
+	dummyDigest := releaseverify.FileDigest{SHA256: strings.Repeat("c", 64), Size: 128}
+	manifest := releaseverify.Manifest{
+		SchemaVersion: releaseverify.ManifestSchemaVersion,
+		Repo:          releaseverify.DefaultRepo,
+		Tag:           "v0.2.0",
+		Version:       "v0.2.0",
+		Commit:        strings.Repeat("a", 40),
+		Channel:       "stable",
+		PublishedAt:   "2026-12-14T00:00:00Z",
+		GoVersion:     "1.27.4",
+		KeyID:         ephemeralKey.ID,
+		Skills:        map[string]releaseverify.FileDigest{releaseverify.SkillArchivePath: dummyDigest},
+		Targets: map[string]releaseverify.TargetAsset{
+			platformKey: {
+				Archive: archiveName,
+				URL:     releaseverify.FixedTagAssetURL(releaseverify.DefaultDownloadBaseURL, "v0.2.0", archiveName),
+				SHA256:  strings.Repeat("d", 64),
+				Size:    4096,
+				Binaries: map[string]releaseverify.FileDigest{
+					"wefty":       dummyDigest,
+					"wefty-l1":    dummyDigest,
+					"wefty-l3":    dummyDigest,
+					"wefty-agent": dummyDigest,
+				},
+			},
+		},
+	}
+	rawManifest, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(keyDir, releaseverify.ManifestFilename)
+	if err := os.WriteFile(manifestPath, rawManifest, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.CommandContext(t.Context(), sshKeygen, "-Y", "sign", "-f", keyPath, "-n", releaseverify.SSHSigNamespace, manifestPath).CombinedOutput(); err != nil {
+		t.Fatalf("ssh-keygen sign failed: %v: %s", err, out)
+	}
+	rawSig, err := os.ReadFile(manifestPath + ".sig")
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	host := f.host
 	opCopy := *host.upgrade
-	opCopy.stageReleaseCheck = fakeReadOnlyStageSeam(t, "v0.2.0", nil, nil)
+	baseSeam := fakeReadOnlyStageSeam(t, "v0.2.0", nil, nil)
+	opCopy.stageReleaseCheck = func(ctx context.Context, req releaseverify.StageRequest) (releaseverify.StagedRelease, error) {
+		sigRes, err := releaseverify.VerifySSHSig(rawManifest, rawSig, []releaseverify.TrustedKey{ephemeralKey}, ephemeralKey.ID, time.Now())
+		if err != nil {
+			return releaseverify.StagedRelease{}, err
+		}
+		target, err := releaseverify.ValidateManifest(manifest, releaseverify.ManifestValidationOptions{
+			ExpectedRepo: releaseverify.DefaultRepo,
+			ExpectedTag:  req.Tag,
+			GOOS:         runtime.GOOS,
+			GOARCH:       runtime.GOARCH,
+		})
+		if err != nil {
+			return releaseverify.StagedRelease{}, err
+		}
+		staged, err := baseSeam(ctx, req)
+		if err != nil {
+			return staged, err
+		}
+		sum := sha256.Sum256(rawManifest)
+		staged.Verified = releaseverify.VerifiedManifest{
+			Manifest:       manifest,
+			ManifestSHA256: "sha256:" + hex.EncodeToString(sum[:]),
+			Target:         target,
+			Signature:      sigRes,
+			RawManifest:    rawManifest,
+		}
+		return staged, nil
+	}
 	host.upgrade = &opCopy
 
 	var textOut bytes.Buffer
@@ -602,10 +784,12 @@ func TestOwnerTryOutLocalSignedReleaseCheckReport(t *testing.T) {
 		t.Fatalf("text check failed: %v", err)
 	}
 	if !strings.Contains(textOut.String(), "Signed release check (read_only_check): passed") ||
-		!strings.Contains(textOut.String(), "Production trust configured: false (source: test_seam)") {
+		!strings.Contains(textOut.String(), "Production trust configured: false (source: injected_test_seam)") ||
+		!strings.Contains(textOut.String(), "Signing key ID: wefty-ephemeral-demo") ||
+		!strings.Contains(textOut.String(), "state_preflight=deferred_to_apply") {
 		t.Fatalf("unexpected text pass output:\n%s", textOut.String())
 	}
-	t.Logf("--- Test-seam read-only verification & preflight report ---\n%s", textOut.String())
+	t.Logf("--- Ephemeral-key verified (injected_test_seam) read-only check report ---\n%s", textOut.String())
 
 	var jsonOut bytes.Buffer
 	if err := executeReleaseCheckWithHost(t.Context(), host, "v0.2.0", globalOptions{jsonOutput: true}, &jsonOut); err != nil {
@@ -615,10 +799,10 @@ func TestOwnerTryOutLocalSignedReleaseCheckReport(t *testing.T) {
 	if err := json.Unmarshal(jsonOut.Bytes(), &decoded); err != nil {
 		t.Fatalf("decode json report: %v\n%s", err, jsonOut.String())
 	}
-	if decoded.Status != "passed" || decoded.TrustConfigured || decoded.TrustSource != "test_seam" || !decoded.Checks.SkillsValidated {
+	if decoded.Status != "passed" || decoded.TrustConfigured || decoded.TrustSource != "injected_test_seam" || decoded.SigningKeyID != "wefty-ephemeral-demo" || !decoded.Checks.StatePreflightDeferred || !decoded.Checks.SkillsValidated {
 		t.Fatalf("unexpected json report: %+v", decoded)
 	}
 
-	// Prove zero files, services, receipts, or databases changed across all three runs.
+	// Prove literally zero files (including SQLite .sqlite/.sqlite-wal/.sqlite-shm) changed across all runs.
 	assertTreeUnchanged(t, f.home, before)
 }

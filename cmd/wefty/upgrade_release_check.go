@@ -14,25 +14,26 @@ import (
 
 	"github.com/Derek-X-Wang/wefty/internal/connprofile"
 	"github.com/Derek-X-Wang/wefty/internal/releaseverify"
-	"github.com/Derek-X-Wang/wefty/internal/serviceplan"
-	"github.com/Derek-X-Wang/wefty/internal/upgradestate"
 	"github.com/Derek-X-Wang/wefty/runner/ocicontrol"
 )
 
 // releaseCheckSteps records each read-only verification and preflight stage.
+// Live SQLite databases are never opened by read-only --check-release (even
+// mode=ro WAL opens can create or mutate -shm sidecars), so state compatibility
+// is explicitly marked deferred to apply.
 type releaseCheckSteps struct {
-	ReceiptValid       bool `json:"receipt_valid"`
-	SignatureAndStage  bool `json:"signature_and_stage"`
-	BinaryVersionMatch bool `json:"binary_version_match"`
-	ProfilePreflight   bool `json:"profile_preflight"`
-	StatePreflight     bool `json:"state_preflight"`
-	StatePreflightNA   bool `json:"state_preflight_not_applicable,omitempty"`
-	SkillsValidated    bool `json:"skills_validated"`
+	ReceiptValid           bool `json:"receipt_valid"`
+	SignatureAndStage      bool `json:"signature_and_stage"`
+	BinaryVersionMatch     bool `json:"binary_version_match"`
+	ProfilePreflight       bool `json:"profile_preflight"`
+	StatePreflightDeferred bool `json:"state_preflight_deferred"`
+	SkillsValidated        bool `json:"skills_validated"`
 }
 
 // releaseCheckReport summarizes a strictly read-only signed release verification
 // and local preflight check. It never mutates installed binaries, services,
-// claims, live databases, receipts, conversion records, or prior scratch folders.
+// claims, live databases (or SQLite sidecars), receipts, conversion records, or
+// prior scratch folders.
 type releaseCheckReport struct {
 	Mode             string            `json:"mode"`
 	Status           string            `json:"status"`
@@ -91,13 +92,9 @@ func writeReleaseCheckText(w io.Writer, r releaseCheckReport) error {
 	if r.AlreadyInstalled {
 		b.WriteString("Already installed: yes (installed binaries match candidate)\n")
 	}
-	stateStatus := fmt.Sprintf("%t", r.Checks.StatePreflight)
-	if r.Checks.StatePreflightNA {
-		stateStatus = "n/a (join role has no local L1/L3 SQLite)"
-	}
-	fmt.Fprintf(&b, "Checks: receipt=%t signature_and_stage=%t binary_version=%t profile_preflight=%t state_preflight=%s skills=%t\n",
+	fmt.Fprintf(&b, "Checks: receipt=%t signature_and_stage=%t binary_version=%t profile_preflight=%t state_preflight=deferred_to_apply skills=%t\n",
 		r.Checks.ReceiptValid, r.Checks.SignatureAndStage, r.Checks.BinaryVersionMatch,
-		r.Checks.ProfilePreflight, stateStatus, r.Checks.SkillsValidated)
+		r.Checks.ProfilePreflight, r.Checks.SkillsValidated)
 	if r.Status == "refused" {
 		fmt.Fprintf(&b, "Refusal [%s]: %s\n", r.RefusalCode, r.RefusalReason)
 	}
@@ -133,23 +130,28 @@ func classifyReleaseCheckRefusal(err error) string {
 
 // runSignedReleaseCheck performs a strictly read-only signed release verification
 // and local preflight check against the current installation. It writes ONLY to
-// an ephemeral owned directory in os.TempDir() and removes that scratch directory
-// on both success and failure. It never touches locks, old .upgrade-* directories,
-// live databases, services, claims, receipts, or conversion records.
+// an ephemeral owned directory under a canonically verified external temp root
+// and removes that scratch directory on both success and failure (failing
+// truthfully if cleanup fails). It never opens live SQLite databases (state
+// compatibility is deferred to apply) and never touches locks, old .upgrade-*
+// directories, services, claims, receipts, or conversion records.
 func runSignedReleaseCheck(ctx context.Context, host setupHost, tag string) (report releaseCheckReport, resultErr error) {
 	hasTestSeam := host.upgrade != nil && host.upgrade.stageReleaseCheck != nil
 	trustSource := "unconfigured_production"
 	if releaseverify.SignedReleasesActive() {
 		trustSource = "production"
 	} else if hasTestSeam {
-		trustSource = "test_seam"
+		trustSource = "injected_test_seam"
 	}
 	report = releaseCheckReport{
 		Mode:            "read_only_check",
 		Status:          "refused",
 		TrustConfigured: releaseverify.SignedReleasesActive(),
 		TrustSource:     trustSource,
-		NextStep:        "read-only check only; no installed files, services, claims, receipts, or databases were modified (signed release apply is a separate stage)",
+		Checks: releaseCheckSteps{
+			StatePreflightDeferred: true,
+		},
+		NextStep: "read-only check only; no installed files, services, claims, receipts, or live SQLite databases were opened or modified (state compatibility and apply are deferred to a separate stage)",
 	}
 	refuse := func(code string, err error) (releaseCheckReport, error) {
 		report.Status = "refused"
@@ -195,11 +197,10 @@ func runSignedReleaseCheck(ctx context.Context, host setupHost, tag string) (rep
 	report.CurrentVersion = receipt.InstalledVersion
 
 	var (
-		roleString   string
-		names        []string
-		loginPATH    string
-		needStateDBs bool
-		op           upgradeHost
+		roleString string
+		names      []string
+		loginPATH  string
+		op         upgradeHost
 	)
 	if fleetRole != "" {
 		profile, _, err := readFleetUpgradeInstall(paths, fleetRole)
@@ -221,7 +222,6 @@ func runSignedReleaseCheck(ctx context.Context, host setupHost, tag string) (rep
 		}
 		roleString = string(fleetRole)
 		names = fleetUpgradeBinaries(plan)
-		needStateDBs = fleetRole == serviceplan.ControlPlane
 		op = fleetUpgradeOperations(host, paths, profile, plan)
 	} else {
 		if host.goos == "linux" {
@@ -252,20 +252,33 @@ func runSignedReleaseCheck(ctx context.Context, host setupHost, tag string) (rep
 		}
 		roleString = "legacy-plain"
 		names = setupBinaries
-		needStateDBs = true
 		op = upgradeOperations(host)
 	}
 	report.Role = roleString
 
-	// Ephemeral owned scratch strictly outside $HOME and paths.data; cleaned on
-	// both success and failure so zero existing files or old scratch are touched.
-	scratchDir, err := os.MkdirTemp("", "wefty-.upgrade-check-*")
+	// Canonically validate external scratch parent BEFORE creating any directory so
+	// a symlinked or install-contained TMPDIR can never place scratch inside $HOME,
+	// paths.data, paths.config, paths.bin, or paths.launchAgents.
+	scratchDir, err := createExternalCheckScratch(home, paths)
 	if err != nil {
-		return refuse("scratch_failed", err)
+		return refuse("scratch_unsafe", err)
+	}
+	removeFn := os.RemoveAll
+	if op.removeCheckScratch != nil {
+		removeFn = op.removeCheckScratch
 	}
 	defer func() {
-		if rmErr := os.RemoveAll(scratchDir); rmErr != nil {
-			resultErr = errors.Join(resultErr, fmt.Errorf("remove ephemeral check scratch %s: %w", scratchDir, rmErr))
+		if rmErr := removeFn(scratchDir); rmErr != nil {
+			cleanupErr := fmt.Errorf("remove ephemeral check scratch %s: %w", scratchDir, rmErr)
+			if resultErr == nil {
+				report.Status = "refused"
+				report.RefusalCode = "cleanup_failed"
+				report.RefusalReason = cleanupErr.Error()
+				resultErr = cleanupErr
+			} else {
+				report.RefusalReason = fmt.Sprintf("%s; %v", report.RefusalReason, cleanupErr)
+				resultErr = errors.Join(resultErr, cleanupErr)
+			}
 		}
 	}()
 
@@ -311,6 +324,8 @@ func runSignedReleaseCheck(ctx context.Context, host setupHost, tag string) (rep
 	report.Checks.BinaryVersionMatch = true
 
 	// 2. Verify profile readability read-only on all staged role binaries.
+	// serviceplan.ProfilePreflight only reads paths.profile (never opens SQLite,
+	// participant state, or network listeners).
 	if fleetRole != "" {
 		if err := checkFleetUpgradeBinaries(prep, op, paths, fleetRole, staged.BinariesDir, loginPATH, names); err != nil {
 			return refuse("profile_preflight_failed", err)
@@ -322,24 +337,7 @@ func runSignedReleaseCheck(ctx context.Context, host setupHost, tag string) (rep
 	}
 	report.Checks.ProfilePreflight = true
 
-	// 3. Verify SQLite state compatibility against safe ephemeral copies (never live DBs).
-	if needStateDBs {
-		for i, name := range []string{"wefty-l1", "wefty-l3"} {
-			liveDB := filepath.Join(paths.data, []string{"l1.sqlite", "l3.sqlite"}[i])
-			copyDB := filepath.Join(scratchDir, fmt.Sprintf("preflight-%d.sqlite", i))
-			if err := upgradestate.Snapshot(prep, liveDB, copyDB); err != nil {
-				return refuse("state_preflight_failed", fmt.Errorf("snapshot %s for read-only preflight: %w", filepath.Base(liveDB), err))
-			}
-			if _, err := op.command(prep, scratchDir, upgradeEnvironment(loginPATH), filepath.Join(staged.BinariesDir, name), "--state-preflight", "--db="+copyDB); err != nil {
-				return refuse("state_preflight_failed", fmt.Errorf("%s --state-preflight failed: %w", name, err))
-			}
-		}
-		report.Checks.StatePreflight = true
-	} else {
-		report.Checks.StatePreflightNA = true
-	}
-
-	// 4. Validate staged skill set confined via os.OpenRoot (non-empty regular SKILL.md).
+	// 3. Validate staged skill set confined via os.OpenRoot (non-empty regular SKILL.md).
 	if err := validateStagedSkillSet(paths, staged.SkillsDir); err != nil {
 		return refuse("skills_invalid", err)
 	}
@@ -359,6 +357,76 @@ func runSignedReleaseCheck(ctx context.Context, host setupHost, tag string) (rep
 	report.AlreadyInstalled = already
 	report.Status = "passed"
 	return report, nil
+}
+
+// createExternalCheckScratch canonically resolves os.TempDir() and all installed
+// home/data/config/bin/launchAgents boundaries (following symlinks/aliases) and
+// refuses to create scratch if the temp root is missing, non-directory, or
+// contained inside any installed boundary.
+func createExternalCheckScratch(canonicalHome string, paths setupPaths) (string, error) {
+	rawParent := strings.TrimSpace(os.TempDir())
+	if rawParent == "" {
+		return "", errors.New("temporary scratch parent (TMPDIR) is empty")
+	}
+	canonicalParent, err := filepath.EvalSymlinks(rawParent)
+	if err != nil {
+		return "", fmt.Errorf("resolve temporary scratch parent %s: %w", rawParent, err)
+	}
+	info, err := os.Stat(canonicalParent)
+	if err != nil {
+		return "", fmt.Errorf("stat temporary scratch parent %s: %w", canonicalParent, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("temporary scratch parent %s is not a directory", canonicalParent)
+	}
+
+	boundaries := canonicalInstallBoundaries(canonicalHome, paths)
+	for _, b := range boundaries {
+		if isSameOrSubpath(b, canonicalParent) {
+			return "", fmt.Errorf("refusing temporary scratch parent %s inside installed boundary %s", canonicalParent, b)
+		}
+	}
+
+	scratchDir, err := os.MkdirTemp(canonicalParent, "wefty-.upgrade-check-*")
+	if err != nil {
+		return "", fmt.Errorf("create ephemeral check scratch: %w", err)
+	}
+	canonicalScratch, err := filepath.EvalSymlinks(scratchDir)
+	if err != nil {
+		_ = os.RemoveAll(scratchDir)
+		return "", fmt.Errorf("resolve ephemeral check scratch %s: %w", scratchDir, err)
+	}
+	for _, b := range boundaries {
+		if isSameOrSubpath(b, canonicalScratch) || isSameOrSubpath(canonicalScratch, b) {
+			_ = os.RemoveAll(scratchDir)
+			return "", fmt.Errorf("refusing ephemeral check scratch %s overlapping installed boundary %s", canonicalScratch, b)
+		}
+	}
+	return canonicalScratch, nil
+}
+
+func canonicalInstallBoundaries(canonicalHome string, paths setupPaths) []string {
+	candidates := []string{canonicalHome, paths.data, paths.config, paths.bin, paths.launchAgents}
+	out := make([]string, 0, len(candidates))
+	for _, p := range candidates {
+		if p == "" {
+			continue
+		}
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			out = append(out, filepath.Clean(resolved))
+		} else {
+			out = append(out, filepath.Clean(p))
+		}
+	}
+	return out
+}
+
+func isSameOrSubpath(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 // readStrictSetupReceipt reads setup-files.json strictly read-only, rejecting

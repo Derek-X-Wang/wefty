@@ -75,20 +75,22 @@ type upgradeHost struct {
 	// pin is the operator's --commit: a full lowercase commit that the fetched
 	// main must contain. Empty means build the fetched main.
 	pin string
-	// stageReleaseCheck is an internal test seam for isolated read-only
-	// --check-release tests; production always uses releaseverify.DefaultClient().
-	stageReleaseCheck func(context.Context, releaseverify.StageRequest) (releaseverify.StagedRelease, error)
-	build             func(context.Context, string, string, string, string) error
-	command           func(context.Context, string, []string, string, ...string) ([]byte, error)
-	observe           func(context.Context, connprofile.Profile) (l1.Node, error)
-	setClaims         func(context.Context, connprofile.Profile, l1.NodeIntentRequest) (l1.Node, error)
-	readNode          func(context.Context, connprofile.Profile) (l1.Node, error)
-	readJob           func(context.Context, connprofile.Profile, string) (l1.Job, error)
-	restartService    func(context.Context, connprofile.Profile, string, string) (l1.Job, error)
-	recoverService    func(context.Context, connprofile.Profile, string, l1.ServiceRestartRequest) (l1.Job, error)
-	interruptAttempt  func(context.Context, connprofile.Profile, string, l1.InterruptRestartableAttemptRequest) (l1.Job, error)
-	now               func() time.Time
-	wait              func(context.Context, time.Duration) error
+	// stageReleaseCheck and removeCheckScratch are internal test seams for isolated
+	// read-only --check-release tests; production always uses releaseverify.DefaultClient()
+	// and os.RemoveAll.
+	stageReleaseCheck  func(context.Context, releaseverify.StageRequest) (releaseverify.StagedRelease, error)
+	removeCheckScratch func(string) error
+	build              func(context.Context, string, string, string, string) error
+	command            func(context.Context, string, []string, string, ...string) ([]byte, error)
+	observe            func(context.Context, connprofile.Profile) (l1.Node, error)
+	setClaims          func(context.Context, connprofile.Profile, l1.NodeIntentRequest) (l1.Node, error)
+	readNode           func(context.Context, connprofile.Profile) (l1.Node, error)
+	readJob            func(context.Context, connprofile.Profile, string) (l1.Job, error)
+	restartService     func(context.Context, connprofile.Profile, string, string) (l1.Job, error)
+	recoverService     func(context.Context, connprofile.Profile, string, l1.ServiceRestartRequest) (l1.Job, error)
+	interruptAttempt   func(context.Context, connprofile.Profile, string, l1.InterruptRestartableAttemptRequest) (l1.Job, error)
+	now                func() time.Time
+	wait               func(context.Context, time.Duration) error
 }
 
 type upgradeDrainCounts struct {
