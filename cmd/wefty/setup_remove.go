@@ -27,15 +27,16 @@ import (
 const setupManifestName = "setup-files.json"
 
 type setupManifest struct {
-	ProofRoot        string                `json:"proof_root,omitempty"`
-	Computer         *setupComputerOptions `json:"computer,omitempty"`
-	LinuxLogRoot     string                `json:"linux_log_root,omitempty"`
-	History          *plainHistory         `json:"history,omitempty"`
-	Role             serviceplan.Role      `json:"role,omitempty"`
-	InstalledVersion string                `json:"installed_version,omitempty"`
-	UpgradeSource    bool                  `json:"upgrade_source,omitempty"`
-	Version          int                   `json:"version"`
-	Files            map[string]string     `json:"files"`
+	ProofRoot          string                `json:"proof_root,omitempty"`
+	Computer           *setupComputerOptions `json:"computer,omitempty"`
+	LinuxLogRoot       string                `json:"linux_log_root,omitempty"`
+	History            *plainHistory         `json:"history,omitempty"`
+	Role               serviceplan.Role      `json:"role,omitempty"`
+	InstalledVersion   string                `json:"installed_version,omitempty"`
+	AntiDowngradeFloor string                `json:"anti_downgrade_floor,omitempty"`
+	UpgradeSource      bool                  `json:"upgrade_source,omitempty"`
+	Version            int                   `json:"version"`
+	Files              map[string]string     `json:"files"`
 }
 type setupRemoveReport struct {
 	Retained []string `json:"retained,omitempty"`

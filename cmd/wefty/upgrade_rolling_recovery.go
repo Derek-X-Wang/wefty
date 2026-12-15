@@ -549,6 +549,7 @@ func refreshRollingPartialReceipt(paths setupPaths, written map[string]string) e
 	if manifest.Version != 1 {
 		return generationControlConflict("invalid partial installation manifest")
 	}
+	manifest.AntiDowngradeFloor = higherReleaseTag(manifest.AntiDowngradeFloor, manifest.InstalledVersion)
 	manifest.InstalledVersion = ""
 	manifest.UpgradeSource = true
 	if manifest.Files == nil {

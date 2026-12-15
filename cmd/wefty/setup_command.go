@@ -136,29 +136,31 @@ type setupRequest struct {
 	hostVMMinimumFreeBytes uint64
 	rollingCompletion      func([]setupFile) error
 	// Only upgrade under its held installation lock may replace node activation.
-	activateGeneration  func(context.Context, launchagent.Agent) (launchagent.Action, error)
-	computer            setupComputerOptions
-	abandonConversion   bool
-	convertPlain        bool
-	joinCode            string
-	withPerson          bool
-	role                string
-	coordinatorURL      string
-	fleetCoordinatorURL string
-	skipSmokeRun        bool
-	afterFleetStep      func(string) error
-	from                string
-	nodeID              string
-	installedVersion    string
-	skillSource         fs.FS
-	beforeWrites        func() error
-	beforeService       func(int) error
-	serviceContext      func(int) context.Context
-	afterService        func(int, launchagent.Action) error
-	lockHeld            bool
-	wroteFile           func(string, []byte)
-	deferNodeBinary     bool
-	deferSkills         bool
+	activateGeneration    func(context.Context, launchagent.Agent) (launchagent.Action, error)
+	computer              setupComputerOptions
+	abandonConversion     bool
+	convertPlain          bool
+	joinCode              string
+	withPerson            bool
+	role                  string
+	coordinatorURL        string
+	fleetCoordinatorURL   string
+	skipSmokeRun          bool
+	afterFleetStep        func(string) error
+	from                  string
+	nodeID                string
+	installedVersion      string
+	antiDowngradeFloor    string
+	preserveUpgradeSource bool
+	skillSource           fs.FS
+	beforeWrites          func() error
+	beforeService         func(int) error
+	serviceContext        func(int) context.Context
+	afterService          func(int, launchagent.Action) error
+	lockHeld              bool
+	wroteFile             func(string, []byte)
+	deferNodeBinary       bool
+	deferSkills           bool
 }
 
 // setupPaths are the standard locations under one owner's home. Every
@@ -786,13 +788,26 @@ func runSetup(ctx context.Context, host setupHost, request setupRequest) (setupR
 			change: "installed " + filepath.Join(paths.bin, name)}}, files...)
 	}
 	previous := setupManifest{Version: 1, Files: map[string]string{}}
-	manifest := setupManifest{Computer: request.computer.recorded(), Version: 1, InstalledVersion: request.installedVersion, UpgradeSource: request.installedVersion != "", Files: map[string]string{}}
+	manifest := setupManifest{
+		Computer:           request.computer.recorded(),
+		Version:            1,
+		InstalledVersion:   request.installedVersion,
+		AntiDowngradeFloor: request.antiDowngradeFloor,
+		UpgradeSource:      request.installedVersion != "" && !request.preserveUpgradeSource,
+		Files:              map[string]string{},
+	}
 	if host.proof {
 		manifest.ProofRoot = filepath.Join(paths.home, proofInstallRelative)
 	}
 	if payload, err := homeRoot.ReadFile(filepath.Join(paths.configRel, setupManifestName)); err == nil {
 		if json.Unmarshal(payload, &previous) == nil && previous.Version == 1 {
 			manifest.Role = previous.Role
+			if request.preserveUpgradeSource {
+				manifest.UpgradeSource = previous.UpgradeSource
+			}
+			if manifest.AntiDowngradeFloor == "" {
+				manifest.AntiDowngradeFloor = previous.AntiDowngradeFloor
+			}
 			if request.installedVersion == "" {
 				manifest.UpgradeSource = previous.UpgradeSource
 				unchanged := true
