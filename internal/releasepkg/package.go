@@ -26,6 +26,10 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+// ErrOutputExists is returned when AssembleRelease is asked to publish into an
+// already-existing destination directory or path.
+var ErrOutputExists = errors.New("release output destination already exists")
+
 // TargetBuildOptions configures building and archiving one Unix platform target.
 type TargetBuildOptions struct {
 	RepoRoot       string
@@ -163,24 +167,15 @@ func buildBinaries(ctx context.Context, repoRoot, outDir, tag, commit, goos, goa
 	return nil
 }
 
-type countingWriter struct {
-	w     io.Writer
-	count int64
-}
-
-func (c *countingWriter) Write(p []byte) (int, error) {
-	n, err := c.w.Write(p)
-	c.count += int64(n)
-	return n, err
-}
-
 // PackageTargetArchive creates a byte-deterministic .tar.gz for one target from
 // binaries in binDir plus repoRoot's skills/wefty/SKILL.md, LICENSE, and README.md.
 //
 // It streams inputs directly into a temporary archive in OutputDir without
-// buffering binaries or the whole archive in memory, enforces member/archive
-// byte caps, and atomically renames into place only on complete success so
-// failure never replaces a previous archive or leaves partial output.
+// buffering binaries or the whole archive in memory, enforces compressed and
+// decompressed byte caps while writing on both sides of gzip (covering headers,
+// payloads, padding, and tar/gzip close trailers), and atomically renames into
+// place only on complete success so failure never replaces a previous archive
+// or leaves partial output.
 func PackageTargetArchive(opts TargetBuildOptions, binDir string) (TargetMetadata, error) {
 	if !releaseverify.IsSupportedPlatform(opts.GOOS, opts.GOARCH) {
 		return TargetMetadata{}, fmt.Errorf("%w: unsupported release target %s/%s", releaseverify.ErrUnsupportedPlatform, opts.GOOS, opts.GOARCH)
@@ -250,18 +245,28 @@ func PackageTargetArchive(opts TargetBuildOptions, binDir string) (TargetMetadat
 	}()
 
 	archiveHasher := sha256.New()
-	cw := &countingWriter{w: io.MultiWriter(tmpFile, archiveHasher)}
-	gz, err := gzip.NewWriterLevel(cw, gzip.BestCompression)
+	compWriter := releaseverify.NewStrictLimitWriter(
+		io.MultiWriter(tmpFile, archiveHasher),
+		limits.MaxCompressedBytes,
+		"compressed archive",
+		releaseverify.ErrCompressedLimitExceeded,
+	)
+	gz, err := gzip.NewWriterLevel(compWriter, gzip.BestCompression)
 	if err != nil {
 		return TargetMetadata{}, err
 	}
 	gz.Header.ModTime = time.Time{}
 	gz.Header.OS = 255 // unknown/platform-independent for deterministic output
-	tw := tar.NewWriter(gz)
+	decompWriter := releaseverify.NewStrictLimitWriter(
+		gz,
+		limits.MaxDecompressedBytes,
+		"decompressed archive",
+		releaseverify.ErrDecompressedLimitExceeded,
+	)
+	tw := tar.NewWriter(decompWriter)
 
 	binDigests := map[string]releaseverify.FileDigest{}
 	var skillDigest releaseverify.FileDigest
-	var totalUncompressed int64
 
 	for _, sp := range specs {
 		f, limited, declaredSize, err := releaseverify.OpenBoundedRegularFile(sp.srcPath, limits.MaxEntryBytes, sp.kind, releaseverify.ErrEntryLimitExceeded)
@@ -271,11 +276,6 @@ func PackageTargetArchive(opts TargetBuildOptions, binDir string) (TargetMetadat
 		if declaredSize == 0 && (sp.binName != "" || sp.tarName == releaseverify.SkillArchivePath) {
 			_ = f.Close()
 			return TargetMetadata{}, fmt.Errorf("%w: %s is empty", releaseverify.ErrMissingArchiveEntry, sp.kind)
-		}
-		totalUncompressed += declaredSize
-		if totalUncompressed > limits.MaxDecompressedBytes {
-			_ = f.Close()
-			return TargetMetadata{}, fmt.Errorf("%w: packaged entries exceed limit (%d bytes)", releaseverify.ErrDecompressedLimitExceeded, limits.MaxDecompressedBytes)
 		}
 		hdr := &tar.Header{
 			Name:     sp.tarName,
@@ -318,9 +318,6 @@ func PackageTargetArchive(opts TargetBuildOptions, binDir string) (TargetMetadat
 	if err := gz.Close(); err != nil {
 		return TargetMetadata{}, err
 	}
-	if cw.count > limits.MaxCompressedBytes {
-		return TargetMetadata{}, fmt.Errorf("%w: packaged archive size %d exceeds limit (%d bytes)", releaseverify.ErrCompressedLimitExceeded, cw.count, limits.MaxCompressedBytes)
-	}
 	if err := tmpFile.Chmod(0o644); err != nil {
 		return TargetMetadata{}, err
 	}
@@ -346,7 +343,7 @@ func PackageTargetArchive(opts TargetBuildOptions, binDir string) (TargetMetadat
 		Archive:        archiveName,
 		ArchivePath:    archivePath,
 		SHA256:         hex.EncodeToString(archiveHasher.Sum(nil)),
-		Size:           cw.count,
+		Size:           compWriter.BytesWritten(),
 		AppleNotarized: opts.AppleNotarized,
 		AppleTeamID:    opts.AppleTeamID,
 		Binaries:       binDigests,
@@ -372,23 +369,29 @@ type AssembleOptions struct {
 	OutputDir         string
 	AppleNotarized    map[string]bool
 	AppleTeamID       string
+	// WriteTestAllowedSigners, when true (requires TestOnly), includes
+	// test-allowed-signers inside the atomically published output directory.
+	WriteTestAllowedSigners bool
 	// ArchiveLimits overrides default compressed/decompressed archive caps (zero uses production defaults).
 	ArchiveLimits releaseverify.ArchiveLimits
 }
 
 // AssembleResult reports the paths and manifest produced by AssembleRelease.
 type AssembleResult struct {
-	Manifest       releaseverify.Manifest
-	ManifestPath   string
-	SignaturePath  string
-	SHA256SumsPath string
+	Manifest               releaseverify.Manifest
+	ManifestPath           string
+	SignaturePath          string
+	SHA256SumsPath         string
+	TestAllowedSignersPath string
 }
 
 // AssembleRelease validates every packaged platform archive through the shared
 // bounded streaming walker, signs the canonical manifest ONLY after all inputs
-// validate, self-verifies the signature and manifest, stages all outputs in a
-// hidden staging directory inside OutputDir, and atomically promotes them on
-// complete success so failure never replaces previous outputs or leaves partials.
+// validate, verifies the complete staged output set offline, and publishes the
+// entire directory into a fresh OutputDir with a single same-filesystem
+// os.Rename. An already-existing OutputDir is refused with ErrOutputExists and
+// zero writes so failing or concurrent assemblies never leave mixed or partial
+// outputs.
 func AssembleRelease(opts AssembleOptions) (AssembleResult, error) {
 	if opts.Repo == "" {
 		opts.Repo = releaseverify.DefaultRepo
@@ -411,10 +414,19 @@ func AssembleRelease(opts AssembleOptions) (AssembleResult, error) {
 	if len(opts.TrustedKeys) == 0 {
 		return AssembleResult{}, releaseverify.ErrNoTrustedKeys
 	}
-	if opts.OutputDir == "" {
+	if opts.WriteTestAllowedSigners && !opts.TestOnly {
+		return AssembleResult{}, fmt.Errorf("%w: WriteTestAllowedSigners requires TestOnly", releaseverify.ErrManifestInvalid)
+	}
+	if strings.TrimSpace(opts.OutputDir) == "" {
 		return AssembleResult{}, errors.New("output directory is required")
 	}
-	if err := os.MkdirAll(opts.OutputDir, 0o755); err != nil {
+	outDir := filepath.Clean(opts.OutputDir)
+	if outDir == "." || outDir == string(filepath.Separator) {
+		return AssembleResult{}, fmt.Errorf("output directory %q must be a fresh subdirectory path", opts.OutputDir)
+	}
+	if _, err := os.Lstat(outDir); err == nil {
+		return AssembleResult{}, fmt.Errorf("%w: %s", ErrOutputExists, outDir)
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return AssembleResult{}, err
 	}
 
@@ -446,17 +458,22 @@ func AssembleRelease(opts AssembleOptions) (AssembleResult, error) {
 		}
 	}
 
-	// Stage all output files in a hidden sibling staging directory inside OutputDir
-	// so any validation/signing/IO error cleans up completely without touching
-	// previously published outputs in OutputDir.
-	stageDir, err := os.MkdirTemp(opts.OutputDir, ".wefty-assemble-*")
+	parentDir := filepath.Dir(outDir)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return AssembleResult{}, err
+	}
+	// Stage the complete output set in a hidden sibling directory on the same
+	// filesystem as outDir, then publish with ONE atomic os.Rename(stageDir, outDir).
+	stageDir, err := os.MkdirTemp(parentDir, ".wefty-assemble-*")
 	if err != nil {
 		return AssembleResult{}, err
 	}
-	defer os.RemoveAll(stageDir)
-
-	copyArchives := filepath.Clean(opts.ArchivesDir) != filepath.Clean(opts.OutputDir)
-	stagedPromotions := make([]string, 0, len(releaseverify.SupportedPlatforms)+3)
+	cleanupStage := true
+	defer func() {
+		if cleanupStage {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
 
 	targets := map[string]releaseverify.TargetAsset{}
 	var skillDigest *releaseverify.FileDigest
@@ -467,33 +484,25 @@ func AssembleRelease(opts AssembleOptions) (AssembleResult, error) {
 		archiveName := releaseverify.ArchiveName(opts.Tag, goos, goarch)
 		archivePath := filepath.Join(opts.ArchivesDir, archiveName)
 
-		var copyFile *os.File
-		var copyDst io.Writer
-		if copyArchives {
-			if _, statErr := os.Stat(archivePath); errors.Is(statErr, os.ErrNotExist) {
-				if opts.RequireFullMatrix {
-					return AssembleResult{}, fmt.Errorf("%w: missing required platform archive %s", releaseverify.ErrMissingArchiveEntry, archiveName)
-				}
-				continue
+		if _, statErr := os.Stat(archivePath); errors.Is(statErr, os.ErrNotExist) {
+			if opts.RequireFullMatrix {
+				return AssembleResult{}, fmt.Errorf("%w: missing required platform archive %s", releaseverify.ErrMissingArchiveEntry, archiveName)
 			}
-			f, err := os.OpenFile(filepath.Join(stageDir, archiveName), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-			if err != nil {
-				return AssembleResult{}, err
-			}
-			copyFile = f
-			copyDst = f
+			continue
+		}
+		copyFile, err := os.OpenFile(filepath.Join(stageDir, archiveName), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err != nil {
+			return AssembleResult{}, err
 		}
 
-		insp, err := releaseverify.InspectArchiveFile(archivePath, goos, goarch, opts.ArchiveLimits, copyDst)
-		if copyFile != nil {
-			syncErr := copyFile.Sync()
-			closeErr := copyFile.Close()
-			if err == nil && syncErr != nil {
-				err = syncErr
-			}
-			if err == nil && closeErr != nil {
-				err = closeErr
-			}
+		insp, err := releaseverify.InspectArchiveFile(archivePath, goos, goarch, opts.ArchiveLimits, copyFile)
+		syncErr := copyFile.Sync()
+		closeErr := copyFile.Close()
+		if err == nil && syncErr != nil {
+			err = syncErr
+		}
+		if err == nil && closeErr != nil {
+			err = closeErr
 		}
 		if errors.Is(err, os.ErrNotExist) {
 			if opts.RequireFullMatrix {
@@ -503,9 +512,6 @@ func AssembleRelease(opts AssembleOptions) (AssembleResult, error) {
 		}
 		if err != nil {
 			return AssembleResult{}, fmt.Errorf("inspect %s: %w", archiveName, err)
-		}
-		if copyArchives {
-			stagedPromotions = append(stagedPromotions, archiveName)
 		}
 
 		if skillDigest == nil {
@@ -579,8 +585,9 @@ func AssembleRelease(opts AssembleOptions) (AssembleResult, error) {
 	if err != nil {
 		return AssembleResult{}, err
 	}
-	// Fail-closed self-verification before promoting any artifact.
-	if _, err := releaseverify.VerifySSHSig(rawManifest, sigBytes, opts.TrustedKeys, opts.KeyID, publishedAt); err != nil {
+	// Fail-closed self-verification before writing or promoting any artifact.
+	sigRes, err := releaseverify.VerifySSHSig(rawManifest, sigBytes, opts.TrustedKeys, opts.KeyID, publishedAt)
+	if err != nil {
 		return AssembleResult{}, fmt.Errorf("self-verification of signed manifest failed: %w", err)
 	}
 
@@ -595,35 +602,79 @@ func AssembleRelease(opts AssembleOptions) (AssembleResult, error) {
 		fmt.Fprintf(&sumBuf, "%s  %s\n", sumEntries[name], name)
 	}
 
-	// Write all metadata files into stageDir with fsync before promoting anything.
+	// Write and fsync all metadata files into stageDir.
 	metaFiles := []struct {
 		name string
 		data []byte
+		mode os.FileMode
 	}{
-		{releaseverify.ManifestFilename, rawManifest},
-		{releaseverify.ManifestSignatureFilename, sigBytes},
-		{releaseverify.SHA256SumsFilename, sumBuf.Bytes()},
+		{releaseverify.ManifestFilename, rawManifest, 0o644},
+		{releaseverify.ManifestSignatureFilename, sigBytes, 0o644},
+		{releaseverify.SHA256SumsFilename, sumBuf.Bytes(), 0o644},
+	}
+	if opts.WriteTestAllowedSigners {
+		line, err := releaseverify.AllowedSignersLine(sigRes.Key)
+		if err != nil {
+			return AssembleResult{}, err
+		}
+		metaFiles = append(metaFiles, struct {
+			name string
+			data []byte
+			mode os.FileMode
+		}{"test-allowed-signers", []byte(line + "\n"), 0o600})
 	}
 	for _, mf := range metaFiles {
-		if err := writeSyncedFile(filepath.Join(stageDir, mf.name), mf.data, 0o644); err != nil {
-			return AssembleResult{}, err
-		}
-		stagedPromotions = append(stagedPromotions, mf.name)
-	}
-
-	// Promote staged files atomically into OutputDir only after all checks pass.
-	for _, name := range stagedPromotions {
-		if err := os.Rename(filepath.Join(stageDir, name), filepath.Join(opts.OutputDir, name)); err != nil {
+		if err := writeSyncedFile(filepath.Join(stageDir, mf.name), mf.data, mf.mode); err != nil {
 			return AssembleResult{}, err
 		}
 	}
 
-	return AssembleResult{
+	// Verify the complete staged output set offline before publishing.
+	if _, err := releaseverify.VerifyOfflineReleaseDir(releaseverify.OfflineVerifyOptions{
+		Dir:               stageDir,
+		ExpectedRepo:      opts.Repo,
+		ExpectedTag:       opts.Tag,
+		DownloadBaseURL:   opts.DownloadBaseURL,
+		TrustedKeys:       opts.TrustedKeys,
+		ExpectedKeyID:     opts.KeyID,
+		AllowTestOnly:     opts.TestOnly,
+		RequireFullMatrix: opts.RequireFullMatrix,
+		VerifySHA256Sums:  true,
+		Now:               publishedAt,
+		ArchiveLimits:     opts.ArchiveLimits,
+	}); err != nil {
+		return AssembleResult{}, fmt.Errorf("staged release offline self-verification failed: %w", err)
+	}
+
+	if err := os.Chmod(stageDir, 0o755); err != nil {
+		return AssembleResult{}, err
+	}
+	if dirFD, err := os.Open(stageDir); err == nil {
+		_ = dirFD.Sync()
+		_ = dirFD.Close()
+	}
+
+	// Publish the complete verified output set with ONE same-filesystem directory rename.
+	// Because stageDir is non-empty, POSIX rename(2) atomically refuses to overwrite
+	// a non-empty outDir created by a concurrent assembly.
+	if err := os.Rename(stageDir, outDir); err != nil {
+		if _, statErr := os.Lstat(outDir); statErr == nil {
+			return AssembleResult{}, fmt.Errorf("%w: %s (%v)", ErrOutputExists, outDir, err)
+		}
+		return AssembleResult{}, err
+	}
+	cleanupStage = false
+
+	result := AssembleResult{
 		Manifest:       manifest,
-		ManifestPath:   filepath.Join(opts.OutputDir, releaseverify.ManifestFilename),
-		SignaturePath:  filepath.Join(opts.OutputDir, releaseverify.ManifestSignatureFilename),
-		SHA256SumsPath: filepath.Join(opts.OutputDir, releaseverify.SHA256SumsFilename),
-	}, nil
+		ManifestPath:   filepath.Join(outDir, releaseverify.ManifestFilename),
+		SignaturePath:  filepath.Join(outDir, releaseverify.ManifestSignatureFilename),
+		SHA256SumsPath: filepath.Join(outDir, releaseverify.SHA256SumsFilename),
+	}
+	if opts.WriteTestAllowedSigners {
+		result.TestAllowedSignersPath = filepath.Join(outDir, "test-allowed-signers")
+	}
+	return result, nil
 }
 
 func writeSyncedFile(path string, data []byte, mode os.FileMode) error {

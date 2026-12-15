@@ -213,6 +213,59 @@ func (s *strictLimitReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// StrictLimitWriter wraps an io.Writer and enforces an exact <= limit byte cap
+// while writing (including tar headers, padding, and gzip/tar close trailers).
+// Writing up to exactly limit bytes succeeds; attempting to write even 1 byte
+// past limit returns a wrapped sentinel error immediately without forwarding
+// the excess bytes to the underlying writer.
+type StrictLimitWriter struct {
+	w        io.Writer
+	written  int64
+	limit    int64
+	exceeded bool
+	kind     string
+	sentinel error
+}
+
+// NewStrictLimitWriter constructs a StrictLimitWriter with byte cap limit.
+func NewStrictLimitWriter(w io.Writer, limit int64, kind string, sentinel error) *StrictLimitWriter {
+	return &StrictLimitWriter{
+		w:        w,
+		limit:    limit,
+		kind:     kind,
+		sentinel: sentinel,
+	}
+}
+
+func (s *StrictLimitWriter) limitError() error {
+	if s.sentinel != nil {
+		return fmt.Errorf("%w: %s stream exceeded limit (%d bytes)", s.sentinel, s.kind, s.limit)
+	}
+	return fmt.Errorf("%s stream exceeded limit (%d bytes)", s.kind, s.limit)
+}
+
+func (s *StrictLimitWriter) Write(p []byte) (int, error) {
+	if s.exceeded {
+		return 0, s.limitError()
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	remaining := s.limit - s.written
+	if int64(len(p)) > remaining {
+		s.exceeded = true
+		return 0, s.limitError()
+	}
+	n, err := s.w.Write(p)
+	s.written += int64(n)
+	return n, err
+}
+
+// BytesWritten returns the exact number of bytes written through this limiter.
+func (s *StrictLimitWriter) BytesWritten() int64 {
+	return s.written
+}
+
 // BoundedTarGz enforces compressed and decompressed byte caps before tar can
 // parse metadata, plus strict single-member gzip and tar end-of-stream trailer
 // validation.

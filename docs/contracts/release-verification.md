@@ -69,10 +69,15 @@ Assembly (`internal/releasepkg.AssembleRelease`) and offline verification
 (`internal/releaseverify.VerifyOfflineReleaseDir`) share one streaming archive
 walker (`internal/releaseverify.InspectArchiveFile` / `OpenBoundedTarGz`):
 
-- **Zero whole-archive or whole-binary memory buffering:**
+- **Zero whole-archive or whole-binary memory buffering & producer write caps:**
   - `PackageTargetArchive` streams bounded input files (`OpenBoundedRegularFile`)
-    directly into a temporary `.tar.gz` file inside `OutputDir`, syncs/closes
-    it, and atomically renames it into place only on complete success.
+    directly into a temporary `.tar.gz` file inside `OutputDir`, enforces
+    producer byte budgets **while writing** on both sides of gzip via
+    `StrictLimitWriter` (covering the entire tar stream — headers, payloads,
+    padding, and `tar.Writer.Close()` EOF blocks — and the entire compressed
+    stream — gzip header, deflate output, and `gzip.Writer.Close()` CRC32/ISIZE
+    trailer), syncs/closes, and atomically renames into place only on complete
+    success.
   - `InspectArchiveFile` opens local archives via `OpenBoundedRegularFile`
     (verifying regular file and compressed byte cap `<= 512 MiB`, or
     `<= min(512 MiB, signed target.Size)` during offline verification, before
@@ -84,17 +89,21 @@ walker (`internal/releaseverify.InspectArchiveFile` / `OpenBoundedTarGz`):
     `Multistream(false)`, post-tar zero-only drain within the same `512 MiB`
     decompressed cap forcing CRC32/ISIZE validation, and rejection of trailing
     compressed bytes or concatenated gzip streams).
-- **Sign only validated inputs & atomic staged promotion:**
-  - `AssembleRelease` validates every archive through `InspectArchiveFile`,
-    rejects unexpected/mislabeled archive filenames, duplicates, symlinks,
-    hardlinks, path traversals, mislabeled binaries, missing entries, and
-    invalid manifest invariants **before** signing.
-  - All assembled outputs (`*.tar.gz` copies when `ArchivesDir != OutputDir`,
-    `wefty-release-manifest.json`, `wefty-release-manifest.json.sig`, and
-    `SHA256SUMS`) are written and fsynced in a hidden staging directory inside
-    `OutputDir` and promoted via `os.Rename` only after all checks and
-    signature self-verification succeed. Any failure cleans up the staging
-    directory and leaves previous successful outputs untouched.
+- **Sign only validated inputs & single atomic directory rename:**
+  - `AssembleRelease` requires a fresh (non-existent) `OutputDir` and refuses
+    any already-existing destination with `ErrOutputExists` and zero writes.
+  - It validates every archive through `InspectArchiveFile`, rejects
+    unexpected/mislabeled archive filenames, duplicates, symlinks, hardlinks,
+    path traversals, mislabeled binaries, missing entries, and invalid manifest
+    invariants **before** signing.
+  - All outputs (validated `*.tar.gz` copies, `wefty-release-manifest.json`,
+    `wefty-release-manifest.json.sig`, `SHA256SUMS`, and optional
+    `test-allowed-signers` when `--test-only` is set) are written, fsynced, and
+    self-verified offline (`VerifyOfflineReleaseDir`) inside a hidden sibling
+    staging directory on the same filesystem, then published as a complete set
+    via **one** atomic `os.Rename(stageDir, outDir)`. Any failing or losing
+    concurrent assembly cleans up its staging directory and never leaves mixed
+    or partial outputs.
 - **Target-independent manifest validation:**
   - `ValidateManifestMetadata` and `ValidateAllManifestTargets` validate
     schema, identity, `test_only`, skill digests, and supported-platform target

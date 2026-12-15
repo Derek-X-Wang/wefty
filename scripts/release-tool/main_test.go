@@ -221,7 +221,7 @@ func TestRunVerifyOfflineNegativeControlsAndBoundaryEnforcement(t *testing.T) {
 	archiveName := releaseverify.ArchiveName(tag, "linux", "amd64")
 
 	archivesDir := t.TempDir()
-	outDir := t.TempDir()
+	outDir := filepath.Join(t.TempDir(), "assembled")
 	if err := os.WriteFile(filepath.Join(archivesDir, archiveName), archiveBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -325,5 +325,51 @@ func TestRunVerifyOfflineNegativeControlsAndBoundaryEnforcement(t *testing.T) {
 		"--key-id", key.ID,
 	}); !errors.Is(err, releaseverify.ErrNotRegularFile) {
 		t.Fatalf("want ErrNotRegularFile, got %v", err)
+	}
+}
+
+func TestRunAssemblePublishesAtomicallyAndRefusesOccupiedDest(t *testing.T) {
+	repoDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repoDir, "go.mod"), []byte("module example.com/test\n\ngo 1.27.4\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	archiveBytes, _ := buildSyntheticLinuxArchive(t)
+	tag := "v0.0.0-test.1"
+	archivesDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(archivesDir, releaseverify.ArchiveName(tag, "linux", "amd64")), archiveBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	parent := t.TempDir()
+	outDir := filepath.Join(parent, "assembled")
+	if _, err := captureStdout(t, func() error {
+		return runAssemble([]string{
+			"--repo-root", repoDir,
+			"--tag", tag,
+			"--commit", strings.Repeat("a", 40),
+			"--archives-dir", archivesDir,
+			"--out-dir", outDir,
+			"--ephemeral-test-key",
+			"--test-only",
+		})
+	}); err != nil {
+		t.Fatalf("runAssemble into fresh dir failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "test-allowed-signers")); err != nil {
+		t.Fatalf("expected test-allowed-signers in atomically published dir: %v", err)
+	}
+
+	// Re-running into the now-occupied destination refuses with ErrOutputExists.
+	err := runAssemble([]string{
+		"--repo-root", repoDir,
+		"--tag", tag,
+		"--commit", strings.Repeat("a", 40),
+		"--archives-dir", archivesDir,
+		"--out-dir", outDir,
+		"--ephemeral-test-key",
+		"--test-only",
+	})
+	if !errors.Is(err, releasepkg.ErrOutputExists) {
+		t.Fatalf("want ErrOutputExists on occupied destination, got %v", err)
 	}
 }

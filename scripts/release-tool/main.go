@@ -169,48 +169,42 @@ func runAssemble(args []string) error {
 	}
 
 	res, err := releasepkg.AssembleRelease(releasepkg.AssembleOptions{
-		Repo:              *repoSlug,
-		Tag:               *tag,
-		Commit:            *commit,
-		GoVersion:         goVer,
-		PublishedAt:       time.Now().UTC(),
-		DownloadBaseURL:   *downloadBase,
-		KeyID:             *keyID,
-		PrivateKey:        priv,
-		TrustedKeys:       trusted,
-		TestOnly:          *testOnly,
-		RequireFullMatrix: *requireFull,
-		ArchivesDir:       *archivesDir,
-		OutputDir:         *outDir,
-		AppleNotarized:    notarized,
-		AppleTeamID:       *appleTeamID,
-		ArchiveLimits:     toolArchiveLimits.WithDefaults(),
+		Repo:                    *repoSlug,
+		Tag:                     *tag,
+		Commit:                  *commit,
+		GoVersion:               goVer,
+		PublishedAt:             time.Now().UTC(),
+		DownloadBaseURL:         *downloadBase,
+		KeyID:                   *keyID,
+		PrivateKey:              priv,
+		TrustedKeys:             trusted,
+		TestOnly:                *testOnly,
+		RequireFullMatrix:       *requireFull,
+		ArchivesDir:             *archivesDir,
+		OutputDir:               *outDir,
+		AppleNotarized:          notarized,
+		AppleTeamID:             *appleTeamID,
+		WriteTestAllowedSigners: *testOnly,
+		ArchiveLimits:           toolArchiveLimits.WithDefaults(),
 	})
 	if err != nil {
 		return err
 	}
 
-	// Write allowed_signers helper for test/verification scripts when --test-only is set.
-	if *testOnly {
-		line, err := releaseverify.AllowedSignersLine(trusted[0])
-		if err != nil {
-			return err
-		}
-		if err := os.WriteFile(filepath.Join(*outDir, "test-allowed-signers"), []byte(line+"\n"), 0o600); err != nil {
-			return err
-		}
-	}
-
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
-	return enc.Encode(map[string]any{
+	out := map[string]any{
 		"manifest_path":   res.ManifestPath,
 		"signature_path":  res.SignaturePath,
 		"sha256sums_path": res.SHA256SumsPath,
 		"key_id":          *keyID,
 		"public_key":      pubStr,
 		"targets":         len(res.Manifest.Targets),
-	})
+	}
+	if res.TestAllowedSignersPath != "" {
+		out["test_allowed_signers_path"] = res.TestAllowedSignersPath
+	}
+	return enc.Encode(out)
 }
 
 func runVerify(args []string) error {
