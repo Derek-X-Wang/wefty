@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,7 +49,8 @@ func fakeExec(goos, goarch string) []byte {
 	return hdr
 }
 
-func TestPackageDeterminismAndFullFourTargetMatrix(t *testing.T) {
+func makeFakeRepo(t *testing.T) string {
+	t.Helper()
 	repo := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(repo, "skills", "wefty"), 0o755); err != nil {
 		t.Fatal(err)
@@ -62,7 +64,11 @@ func TestPackageDeterminismAndFullFourTargetMatrix(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# wefty\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	return repo
+}
 
+func TestPackageDeterminismAndFullFourTargetMatrix(t *testing.T) {
+	repo := makeFakeRepo(t)
 	commit := strings.Repeat("b", 40)
 	archivesDir := t.TempDir()
 	archivesDir2 := t.TempDir()
@@ -107,7 +113,7 @@ func TestPackageDeterminismAndFullFourTargetMatrix(t *testing.T) {
 		}
 	}
 
-	// Windows target must be refused.
+	// Windows target must be refused with ErrUnsupportedPlatform.
 	if _, err := BuildAndPackageTarget(t.Context(), TargetBuildOptions{
 		RepoRoot:            repo,
 		Tag:                 "v0.2.0",
@@ -116,11 +122,11 @@ func TestPackageDeterminismAndFullFourTargetMatrix(t *testing.T) {
 		GOARCH:              "amd64",
 		OutputDir:           t.TempDir(),
 		PrebuiltBinariesDir: t.TempDir(),
-	}); err == nil {
-		t.Fatal("expected Windows target to be rejected")
+	}); !errors.Is(err, releaseverify.ErrUnsupportedPlatform) {
+		t.Fatalf("expected ErrUnsupportedPlatform for Windows, got %v", err)
 	}
 
-	// Assemble full 4-target matrix with ephemeral key.
+	// Assemble full 4-target matrix with ephemeral key and verify offline.
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -155,20 +161,15 @@ func TestPackageDeterminismAndFullFourTargetMatrix(t *testing.T) {
 	if len(res.Manifest.Targets) != 4 {
 		t.Fatalf("manifest has %d targets, want 4", len(res.Manifest.Targets))
 	}
-	sumsBytes, err := os.ReadFile(res.SHA256SumsPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{
-		"wefty_v0.2.0_darwin_arm64.tar.gz",
-		"wefty_v0.2.0_darwin_amd64.tar.gz",
-		"wefty_v0.2.0_linux_arm64.tar.gz",
-		"wefty_v0.2.0_linux_amd64.tar.gz",
-		releaseverify.ManifestFilename,
-	} {
-		if !strings.Contains(string(sumsBytes), want) {
-			t.Errorf("SHA256SUMS missing %s:\n%s", want, sumsBytes)
-		}
+	if _, err := releaseverify.VerifyOfflineReleaseDir(releaseverify.OfflineVerifyOptions{
+		Dir:               outDir,
+		ExpectedTag:       "v0.2.0",
+		TrustedKeys:       []releaseverify.TrustedKey{key},
+		ExpectedKeyID:     key.ID,
+		RequireFullMatrix: true,
+		VerifySHA256Sums:  true,
+	}); err != nil {
+		t.Fatalf("VerifyOfflineReleaseDir failed: %v", err)
 	}
 }
 
@@ -260,11 +261,11 @@ func TestAssembleRejectsDuplicateMislabeledAndUnsafeInputsBeforeSigning(t *testi
 			{name: "bin/wefty-agent", body: linuxAMD64},
 			{name: releaseverify.SkillArchivePath, body: []byte("# skill\n")},
 		})
-		if err := baseAssemble(dir, out); err == nil || !strings.Contains(err.Error(), "duplicate") {
-			t.Fatalf("expected duplicate entry rejection, got %v", err)
+		if err := baseAssemble(dir, out); !errors.Is(err, releaseverify.ErrDuplicateArchiveEntry) {
+			t.Fatalf("want ErrDuplicateArchiveEntry, got %v", err)
 		}
-		if _, err := os.Stat(filepath.Join(out, releaseverify.ManifestSignatureFilename)); !os.IsNotExist(err) {
-			t.Fatal("assembler must not write signature when input validation fails")
+		if entries, _ := os.ReadDir(out); len(entries) != 0 {
+			t.Fatalf("assembler must leave output dir clean on failure, found %d entries", len(entries))
 		}
 	})
 
@@ -282,8 +283,8 @@ func TestAssembleRejectsDuplicateMislabeledAndUnsafeInputsBeforeSigning(t *testi
 			{name: "bin/wefty-agent", body: linuxAMD64},
 			{name: releaseverify.SkillArchivePath, body: []byte("# skill\n")},
 		})
-		if err := baseAssemble(dir, out); err == nil || !strings.Contains(err.Error(), "mislabeled binary") {
-			t.Fatalf("expected mislabeled binary rejection, got %v", err)
+		if err := baseAssemble(dir, out); !errors.Is(err, releaseverify.ErrInvalidExecutableHeader) {
+			t.Fatalf("want ErrInvalidExecutableHeader, got %v", err)
 		}
 	})
 
@@ -304,8 +305,8 @@ func TestAssembleRejectsDuplicateMislabeledAndUnsafeInputsBeforeSigning(t *testi
 		if err := os.WriteFile(filepath.Join(dir, "wefty_v0.2.0_windows_amd64.tar.gz"), []byte("bad"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := baseAssemble(dir, out); err == nil || !strings.Contains(err.Error(), "unexpected or mislabeled archive") {
-			t.Fatalf("expected mislabeled archive file rejection, got %v", err)
+		if err := baseAssemble(dir, out); !errors.Is(err, releaseverify.ErrUnexpectedArchiveEntry) {
+			t.Fatalf("want ErrUnexpectedArchiveEntry, got %v", err)
 		}
 	})
 
@@ -324,8 +325,8 @@ func TestAssembleRejectsDuplicateMislabeledAndUnsafeInputsBeforeSigning(t *testi
 			{name: releaseverify.SkillArchivePath, body: []byte("# skill\n")},
 			{name: "bin/evil", typeflag: tar.TypeSymlink, linkname: "/etc/passwd"},
 		})
-		if err := baseAssemble(dir, out); err == nil || !strings.Contains(err.Error(), "non-regular") {
-			t.Fatalf("expected unsafe symlink rejection, got %v", err)
+		if err := baseAssemble(dir, out); !errors.Is(err, releaseverify.ErrUnsafeArchiveEntryType) {
+			t.Fatalf("want ErrUnsafeArchiveEntryType, got %v", err)
 		}
 	})
 }
@@ -348,7 +349,6 @@ func TestAssembleEnforcesCompressedAndDecompressedArchiveBounds(t *testing.T) {
 	commit := strings.Repeat("b", 40)
 	linuxAMD64 := fakeExec("linux", "amd64")
 
-	// Build raw tar first so we know exact decompressed and compressed byte sizes.
 	var rawTar bytes.Buffer
 	tw := tar.NewWriter(&rawTar)
 	for _, e := range []struct {
@@ -413,40 +413,38 @@ func TestAssembleEnforcesCompressedAndDecompressedArchiveBounds(t *testing.T) {
 			MaxEntryBytes:        exactDecomp,
 		})
 		if err != nil {
-			t.Fatalf("expected exact cap-at-limit (comp=%d, decomp=%d) to pass, got %v", exactComp, exactDecomp, err)
+			t.Fatalf("expected exact cap-at-limit to pass, got %v", err)
 		}
 		if _, err := os.Stat(filepath.Join(out, archiveName)); err != nil {
 			t.Fatalf("expected copied archive in output dir: %v", err)
 		}
 	})
 
-	t.Run("compressed_over_limit_by_one_byte_fails_without_writing_outputs", func(t *testing.T) {
+	t.Run("compressed_over_limit_by_one_byte_fails", func(t *testing.T) {
 		out, err := runWithLimits(t, gzBuf.Bytes(), releaseverify.ArchiveLimits{
 			MaxCompressedBytes:   exactComp - 1,
 			MaxDecompressedBytes: exactDecomp + 1024,
 			MaxEntryBytes:        exactDecomp,
 		})
-		if err == nil || !strings.Contains(err.Error(), "compressed archive size") {
-			t.Fatalf("expected compressed size limit error, got %v", err)
+		if !errors.Is(err, releaseverify.ErrCompressedLimitExceeded) {
+			t.Fatalf("want ErrCompressedLimitExceeded, got %v", err)
 		}
-		entries, _ := os.ReadDir(out)
-		if len(entries) != 0 {
-			t.Fatalf("expected zero outputs written on compressed limit failure, found %d entries", len(entries))
+		if entries, _ := os.ReadDir(out); len(entries) != 0 {
+			t.Fatalf("expected zero outputs written on failure, found %d", len(entries))
 		}
 	})
 
-	t.Run("decompressed_over_limit_by_one_byte_fails_without_writing_outputs", func(t *testing.T) {
+	t.Run("decompressed_over_limit_by_one_byte_fails", func(t *testing.T) {
 		out, err := runWithLimits(t, gzBuf.Bytes(), releaseverify.ArchiveLimits{
 			MaxCompressedBytes:   exactComp + 1024,
 			MaxDecompressedBytes: exactDecomp - 1,
 			MaxEntryBytes:        exactDecomp,
 		})
-		if err == nil || !strings.Contains(err.Error(), "decompressed archive stream exceeded limit") {
-			t.Fatalf("expected decompressed stream limit error, got %v", err)
+		if !errors.Is(err, releaseverify.ErrDecompressedLimitExceeded) {
+			t.Fatalf("want ErrDecompressedLimitExceeded, got %v", err)
 		}
-		entries, _ := os.ReadDir(out)
-		if len(entries) != 0 {
-			t.Fatalf("expected zero outputs written on decompressed limit failure, found %d entries", len(entries))
+		if entries, _ := os.ReadDir(out); len(entries) != 0 {
+			t.Fatalf("expected zero outputs written on failure, found %d", len(entries))
 		}
 	})
 
@@ -457,12 +455,11 @@ func TestAssembleEnforcesCompressedAndDecompressedArchiveBounds(t *testing.T) {
 			MaxDecompressedBytes: exactDecomp * 4,
 			MaxEntryBytes:        exactDecomp,
 		})
-		if err == nil || !strings.Contains(err.Error(), "trailing compressed data or concatenated gzip") {
-			t.Fatalf("expected concatenated gzip rejection, got %v", err)
+		if !errors.Is(err, releaseverify.ErrArchiveTrailerInvalid) {
+			t.Fatalf("want ErrArchiveTrailerInvalid, got %v", err)
 		}
-		entries, _ := os.ReadDir(out)
-		if len(entries) != 0 {
-			t.Fatalf("expected zero outputs written on concatenated gzip failure, found %d entries", len(entries))
+		if entries, _ := os.ReadDir(out); len(entries) != 0 {
+			t.Fatalf("expected zero outputs written on failure, found %d", len(entries))
 		}
 	})
 
@@ -477,12 +474,134 @@ func TestAssembleEnforcesCompressedAndDecompressedArchiveBounds(t *testing.T) {
 			MaxDecompressedBytes: int64(len(badTar)) + 1024,
 			MaxEntryBytes:        exactDecomp,
 		})
-		if err == nil || !strings.Contains(err.Error(), "non-zero trailing data") {
-			t.Fatalf("expected non-zero trailing data rejection, got %v", err)
+		if !errors.Is(err, releaseverify.ErrArchiveTrailerInvalid) {
+			t.Fatalf("want ErrArchiveTrailerInvalid, got %v", err)
 		}
-		entries, _ := os.ReadDir(out)
-		if len(entries) != 0 {
-			t.Fatalf("expected zero outputs written on trailing data failure, found %d entries", len(entries))
+		if entries, _ := os.ReadDir(out); len(entries) != 0 {
+			t.Fatalf("expected zero outputs written on failure, found %d", len(entries))
 		}
 	})
+}
+
+func TestPackageAndAssembleAtomicStagingPreservesPriorOutputsOnFailure(t *testing.T) {
+	repo := makeFakeRepo(t)
+	commit := strings.Repeat("b", 40)
+	linuxAMD64 := fakeExec("linux", "amd64")
+	darwinARM64 := fakeExec("darwin", "arm64")
+
+	// 1. PackageTargetArchive: establish prior valid archive, then trigger failure
+	// (mislabeled/oversized binary) targeting the same OutputDir and verify prior
+	// archive bytes remain intact and no temp files are left behind.
+	pkgOut := t.TempDir()
+	goodBins := t.TempDir()
+	for _, bin := range releaseverify.AllReleaseBinaries {
+		if err := os.WriteFile(filepath.Join(goodBins, bin), linuxAMD64, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	meta, err := PackageTargetArchive(TargetBuildOptions{
+		RepoRoot: repo, Tag: "v0.2.0", Commit: commit, GOOS: "linux", GOARCH: "amd64", OutputDir: pkgOut,
+	}, goodBins)
+	if err != nil {
+		t.Fatalf("initial package failed: %v", err)
+	}
+	origArchive, err := os.ReadFile(meta.ArchivePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Failing second run (tiny compressed cap forces failure mid-stream).
+	_, err = PackageTargetArchive(TargetBuildOptions{
+		RepoRoot: repo, Tag: "v0.2.0", Commit: commit, GOOS: "linux", GOARCH: "amd64", OutputDir: pkgOut,
+		ArchiveLimits: releaseverify.ArchiveLimits{MaxCompressedBytes: 10},
+	}, goodBins)
+	if !errors.Is(err, releaseverify.ErrCompressedLimitExceeded) {
+		t.Fatalf("expected ErrCompressedLimitExceeded on second package run, got %v", err)
+	}
+	afterArchive, err := os.ReadFile(meta.ArchivePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(origArchive, afterArchive) {
+		t.Fatal("failed PackageTargetArchive mutated previous archive output")
+	}
+	if entries, _ := os.ReadDir(pkgOut); len(entries) != 1 {
+		t.Fatalf("failed PackageTargetArchive left temp/partial files: %d entries", len(entries))
+	}
+
+	// 2. AssembleRelease: establish prior valid assembled output, then trigger
+	// failure (valid target #1 + bad target #2) targeting the same OutputDir and
+	// verify prior manifest, signature, SHA256SUMS, and archive remain untouched.
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := releaseverify.TrustedKey{
+		ID:        "wefty-atomic-test",
+		PublicKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub))),
+		Status:    releaseverify.KeyActive,
+		Role:      releaseverify.KeyRoleRelease,
+	}
+
+	assembleOut := t.TempDir()
+	res1, err := AssembleRelease(AssembleOptions{
+		Tag: "v0.2.0", Commit: commit, GoVersion: "1.27.4",
+		PublishedAt: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC),
+		KeyID:       key.ID, PrivateKey: priv, TrustedKeys: []releaseverify.TrustedKey{key},
+		ArchivesDir: pkgOut, OutputDir: assembleOut,
+	})
+	if err != nil {
+		t.Fatalf("initial assemble failed: %v", err)
+	}
+	origManifest, _ := os.ReadFile(res1.ManifestPath)
+	origSig, _ := os.ReadFile(res1.SignaturePath)
+	origSums, _ := os.ReadFile(res1.SHA256SumsPath)
+	origCopiedArch, _ := os.ReadFile(filepath.Join(assembleOut, meta.Archive))
+
+	// Prepare failing input set: valid linux/amd64 + mislabeled darwin/arm64 (contains linux ELF).
+	badInputs := t.TempDir()
+	if err := os.WriteFile(filepath.Join(badInputs, meta.Archive), origArchive, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeCustomArchive(t, filepath.Join(badInputs, "wefty_v0.2.0_darwin_arm64.tar.gz"), []struct {
+		name     string
+		body     []byte
+		typeflag byte
+		linkname string
+	}{
+		{name: "bin/wefty", body: linuxAMD64}, // wrong OS for darwin/arm64
+		{name: "bin/wefty-l1", body: darwinARM64},
+		{name: "bin/wefty-l3", body: darwinARM64},
+		{name: "bin/wefty-agent", body: darwinARM64},
+		{name: releaseverify.SkillArchivePath, body: []byte("# skill\n")},
+	})
+
+	_, err = AssembleRelease(AssembleOptions{
+		Tag: "v0.2.0", Commit: commit, GoVersion: "1.27.4",
+		PublishedAt: time.Date(2026, 12, 14, 13, 0, 0, 0, time.UTC),
+		KeyID:       key.ID, PrivateKey: priv, TrustedKeys: []releaseverify.TrustedKey{key},
+		ArchivesDir: badInputs, OutputDir: assembleOut,
+	})
+	if !errors.Is(err, releaseverify.ErrInvalidExecutableHeader) {
+		t.Fatalf("expected ErrInvalidExecutableHeader on failing assemble, got %v", err)
+	}
+
+	// Verify all previous outputs are byte-for-byte intact and no staging dirs/partials remain.
+	gotManifest, _ := os.ReadFile(res1.ManifestPath)
+	gotSig, _ := os.ReadFile(res1.SignaturePath)
+	gotSums, _ := os.ReadFile(res1.SHA256SumsPath)
+	gotCopiedArch, _ := os.ReadFile(filepath.Join(assembleOut, meta.Archive))
+	if !bytes.Equal(origManifest, gotManifest) || !bytes.Equal(origSig, gotSig) || !bytes.Equal(origSums, gotSums) || !bytes.Equal(origCopiedArch, gotCopiedArch) {
+		t.Fatal("failed AssembleRelease mutated previous successful outputs")
+	}
+	if _, err := os.Stat(filepath.Join(assembleOut, "wefty_v0.2.0_darwin_arm64.tar.gz")); !os.IsNotExist(err) {
+		t.Fatal("failed AssembleRelease leaked invalid archive into OutputDir")
+	}
+	if entries, _ := os.ReadDir(assembleOut); len(entries) != 4 {
+		t.Fatalf("failed AssembleRelease left extra/staging entries in OutputDir: got %d, want 4", len(entries))
+	}
 }

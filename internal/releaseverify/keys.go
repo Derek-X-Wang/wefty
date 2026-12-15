@@ -8,7 +8,7 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// KeyStatus indicates the lifecycle state of an embedded release signing key.
+// KeyStatus indicates the lifecycle state of a release signing key.
 type KeyStatus string
 
 const (
@@ -27,7 +27,7 @@ const (
 	KeyRoleRecovery KeyRole = "recovery"
 )
 
-// TrustedKey describes one compiled-in release manifest signing public key.
+// TrustedKey describes one Ed25519 release manifest signing public key.
 type TrustedKey struct {
 	ID        string    `json:"id"`
 	PublicKey string    `json:"public_key"` // OpenSSH "ssh-ed25519 AAAA..." format
@@ -39,55 +39,38 @@ type TrustedKey struct {
 
 // TrustedKeys is the compiled-in production release signing keyset.
 //
-// In the secretless Gate 1 source stage, this keyset is intentionally empty so
-// production signed-release verification fails closed until the owner performs
-// Gate 2 key setup and embeds the real release and offline recovery public keys.
+// In the secretless packaging/offline-verification stage, this keyset is
+// intentionally empty so no production release trust is activated until the
+// owner performs Gate 2 key setup and separate device-phase approval.
 var TrustedKeys []TrustedKey
 
-// DefaultToSignedReleases explicitly controls whether bare `wefty upgrade` and
-// automatic `status`/`doctor` update checks default to signed GitHub Releases.
-//
-// It is intentionally decoupled from TrustedKeys so Gate 2 can embed real
-// signing public keys before Gate 3/4 publish the first stable release. Real
-// default activation requires separate owner approval flipping this flag to
-// true after a verified stable release exists. Explicit signed-release requests
-// (`--release`, `--version TAG`) always enter signed mode and fail closed
-// regardless of this flag.
-var DefaultToSignedReleases = false
-
-// SignedReleasesActive reports whether signed-release default rollout is both
-// explicitly activated and backed by at least one compiled-in production key.
-func SignedReleasesActive() bool {
-	return DefaultToSignedReleases && len(TrustedKeys) > 0
-}
-
 // ErrNoTrustedKeys is returned when a verifier has no configured public keys.
-var ErrNoTrustedKeys = errors.New("no trusted release signing keys are configured in this build")
+var ErrNoTrustedKeys = errors.New("no trusted release signing keys are configured")
 
 // Validate ensures a TrustedKey entry is well-formed and uses Ed25519.
 func (k TrustedKey) Validate() (ssh.PublicKey, error) {
 	if k.ID == "" {
-		return nil, errors.New("trusted key id must not be empty")
+		return nil, fmt.Errorf("%w: trusted key id must not be empty", ErrSignatureInvalid)
 	}
 	switch k.Status {
 	case KeyActive, KeyRetiring:
 	default:
-		return nil, fmt.Errorf("trusted key %q has unsupported status %q", k.ID, k.Status)
+		return nil, fmt.Errorf("%w: trusted key %q has unsupported status %q", ErrSignatureInvalid, k.ID, k.Status)
 	}
 	switch k.Role {
 	case KeyRoleRelease, KeyRoleRecovery:
 	default:
-		return nil, fmt.Errorf("trusted key %q has unsupported role %q", k.ID, k.Role)
+		return nil, fmt.Errorf("%w: trusted key %q has unsupported role %q", ErrSignatureInvalid, k.ID, k.Role)
 	}
 	pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(k.PublicKey))
 	if err != nil {
-		return nil, fmt.Errorf("trusted key %q invalid OpenSSH public key: %w", k.ID, err)
+		return nil, fmt.Errorf("%w: trusted key %q invalid OpenSSH public key: %v", ErrSignatureInvalid, k.ID, err)
 	}
 	if pub.Type() != ssh.KeyAlgoED25519 {
-		return nil, fmt.Errorf("trusted key %q must be %s, got %s", k.ID, ssh.KeyAlgoED25519, pub.Type())
+		return nil, fmt.Errorf("%w: trusted key %q must be %s, got %s", ErrSignatureInvalid, k.ID, ssh.KeyAlgoED25519, pub.Type())
 	}
 	if !k.NotBefore.IsZero() && !k.NotAfter.IsZero() && k.NotAfter.Before(k.NotBefore) {
-		return nil, fmt.Errorf("trusted key %q has not_after before not_before", k.ID)
+		return nil, fmt.Errorf("%w: trusted key %q has not_after before not_before", ErrSignatureInvalid, k.ID)
 	}
 	return pub, nil
 }
@@ -98,10 +81,10 @@ func (k TrustedKey) EffectiveAt(at time.Time) error {
 		return nil
 	}
 	if !k.NotBefore.IsZero() && at.Before(k.NotBefore) {
-		return fmt.Errorf("signing key %q is not valid before %s", k.ID, k.NotBefore.UTC().Format(time.RFC3339))
+		return fmt.Errorf("%w: signing key %q is not valid before %s", ErrSignatureInvalid, k.ID, k.NotBefore.UTC().Format(time.RFC3339))
 	}
 	if !k.NotAfter.IsZero() && at.After(k.NotAfter) {
-		return fmt.Errorf("signing key %q expired at %s", k.ID, k.NotAfter.UTC().Format(time.RFC3339))
+		return fmt.Errorf("%w: signing key %q expired at %s", ErrSignatureInvalid, k.ID, k.NotAfter.UTC().Format(time.RFC3339))
 	}
 	return nil
 }

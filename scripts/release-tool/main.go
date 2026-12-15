@@ -10,12 +10,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -30,36 +26,6 @@ import (
 // by small synthetic boundary tests).
 var toolArchiveLimits = releaseverify.DefaultArchiveLimits()
 
-func effectiveToolArchiveLimits() releaseverify.ArchiveLimits {
-	limits := toolArchiveLimits
-	d := releaseverify.DefaultArchiveLimits()
-	if limits.MaxCompressedBytes <= 0 {
-		limits.MaxCompressedBytes = d.MaxCompressedBytes
-	}
-	if limits.MaxDecompressedBytes <= 0 {
-		limits.MaxDecompressedBytes = d.MaxDecompressedBytes
-	}
-	if limits.MaxEntryBytes <= 0 {
-		limits.MaxEntryBytes = d.MaxEntryBytes
-	}
-	return limits
-}
-
-type corruptFirstByteWriter struct {
-	w         io.Writer
-	corrupted bool
-}
-
-func (c *corruptFirstByteWriter) Write(p []byte) (int, error) {
-	if !c.corrupted && len(p) > 0 {
-		buf := append([]byte(nil), p...)
-		buf[0] ^= 0xff
-		c.corrupted = true
-		return c.w.Write(buf)
-	}
-	return c.w.Write(p)
-}
-
 func main() {
 	if err := run(context.Background(), os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "release-tool: %v\n", err)
@@ -69,7 +35,7 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: release-tool <build-target|assemble|verify|verify-native> [flags]")
+		return errors.New("usage: release-tool <build-target|assemble|verify> [flags]")
 	}
 	switch args[0] {
 	case "build-target":
@@ -77,9 +43,7 @@ func run(ctx context.Context, args []string) error {
 	case "assemble":
 		return runAssemble(args[1:])
 	case "verify":
-		return runVerify(ctx, args[1:])
-	case "verify-native":
-		return runVerifyNative(ctx, args[1:])
+		return runVerify(args[1:])
 	default:
 		return fmt.Errorf("unknown subcommand %q", args[0])
 	}
@@ -96,6 +60,7 @@ func runBuildTarget(ctx context.Context, args []string) error {
 	outDir := fs.String("out-dir", "", "output directory for packaged archives")
 	prebuilt := fs.String("prebuilt-dir", "", "optional directory of prebuilt binaries to archive")
 	allowTest := fs.Bool("allow-test-tag", false, "allow synthetic -test.* tags")
+	checkNativeVersion := fs.Bool("check-native-version", false, "execute freshly built binaries with --version when target matches host OS/arch")
 	appleNotarized := fs.Bool("apple-notarized", false, "mark darwin target as Apple notarized")
 	appleTeamID := fs.String("apple-team-id", "", "Apple Team ID for notarized darwin target")
 	if err := fs.Parse(args); err != nil {
@@ -122,8 +87,10 @@ func runBuildTarget(ctx context.Context, args []string) error {
 			OutputDir:           *outDir,
 			PrebuiltBinariesDir: *prebuilt,
 			AllowTestTag:        *allowTest,
+			CheckNativeVersion:  *checkNativeVersion,
 			AppleNotarized:      *appleNotarized && targetOS == "darwin",
 			AppleTeamID:         *appleTeamID,
+			ArchiveLimits:       toolArchiveLimits.WithDefaults(),
 		})
 		if err != nil {
 			return err
@@ -177,7 +144,7 @@ func runAssemble(args []string) error {
 		priv = generated
 		pubStr = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
 	case *privKeyPath != "":
-		rawKey, err := releaseverify.ReadBoundedRegularFile(*privKeyPath, releaseverify.MaxSignatureBytes, "private key")
+		rawKey, err := releaseverify.ReadBoundedRegularFile(*privKeyPath, releaseverify.MaxSignatureBytes, "private key", releaseverify.ErrSignatureInvalid)
 		if err != nil {
 			return err
 		}
@@ -217,6 +184,7 @@ func runAssemble(args []string) error {
 		OutputDir:         *outDir,
 		AppleNotarized:    notarized,
 		AppleTeamID:       *appleTeamID,
+		ArchiveLimits:     toolArchiveLimits.WithDefaults(),
 	})
 	if err != nil {
 		return err
@@ -245,7 +213,7 @@ func runAssemble(args []string) error {
 	})
 }
 
-func runVerify(ctx context.Context, args []string) error {
+func runVerify(args []string) error {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	dir := fs.String("dir", "", "directory containing assembled release artifacts")
 	tag := fs.String("tag", "", "expected release tag")
@@ -254,20 +222,12 @@ func runVerify(ctx context.Context, args []string) error {
 	pubKeyFile := fs.String("public-key-file", "", "OpenSSH public key file (or allowed_signers) to trust")
 	keyID := fs.String("key-id", "", "expected signing key_id")
 	allowTest := fs.Bool("allow-test-only", false, "permit test_only manifests")
-	verifyMatrix := fs.Bool("verify-all-targets", false, "exercise releaseverify.Client.DownloadAndStage across all targets and both roles via isolated loopback HTTP")
-	verifyNegative := fs.Bool("verify-negative-controls", false, "exercise tampered manifest/archive/tag/key fail-closed controls on the isolated loopback copy")
+	requireFull := fs.Bool("require-full-matrix", false, "require all 4 supported Unix targets to be present and verified")
+	verifyNegative := fs.Bool("verify-negative-controls", false, "run offline fail-closed negative controls against isolated temporary copies")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	rawManifest, err := releaseverify.ReadBoundedRegularFile(filepath.Join(*dir, releaseverify.ManifestFilename), releaseverify.MaxManifestBytes, "release manifest")
-	if err != nil {
-		return err
-	}
-	rawSig, err := releaseverify.ReadBoundedRegularFile(filepath.Join(*dir, releaseverify.ManifestSignatureFilename), releaseverify.MaxSignatureBytes, "release manifest signature")
-	if err != nil {
-		return err
-	}
-	pubRaw, err := releaseverify.ReadBoundedRegularFile(*pubKeyFile, releaseverify.MaxSignatureBytes, "public key")
+	pubRaw, err := releaseverify.ReadBoundedRegularFile(*pubKeyFile, releaseverify.MaxSignatureBytes, "public key", releaseverify.ErrSignatureInvalid)
 	if err != nil {
 		return err
 	}
@@ -275,13 +235,18 @@ func runVerify(ctx context.Context, args []string) error {
 	if idx := strings.Index(pubLine, "ssh-ed25519 "); idx > 0 {
 		pubLine = pubLine[idx:]
 	}
-	manifest, err := releaseverify.ParseManifestStrictly(rawManifest)
-	if err != nil {
-		return err
-	}
+
 	expectedKey := *keyID
 	if expectedKey == "" {
-		expectedKey = manifest.KeyID
+		rawManifest, readErr := releaseverify.ReadBoundedRegularFile(filepath.Join(*dir, releaseverify.ManifestFilename), releaseverify.MaxManifestBytes, "release manifest", releaseverify.ErrManifestInvalid)
+		if readErr != nil {
+			return readErr
+		}
+		m, parseErr := releaseverify.ParseManifestStrictly(rawManifest)
+		if parseErr != nil {
+			return parseErr
+		}
+		expectedKey = m.KeyID
 	}
 	trusted := []releaseverify.TrustedKey{{
 		ID:        expectedKey,
@@ -289,492 +254,217 @@ func runVerify(ctx context.Context, args []string) error {
 		Status:    releaseverify.KeyActive,
 		Role:      releaseverify.KeyRoleRelease,
 	}}
-	if _, err := releaseverify.VerifySSHSig(rawManifest, rawSig, trusted, manifest.KeyID, time.Now()); err != nil {
-		return err
+
+	limits := toolArchiveLimits.WithDefaults()
+	verifyOpts := releaseverify.OfflineVerifyOptions{
+		Dir:               *dir,
+		ExpectedRepo:      *repoSlug,
+		ExpectedTag:       *tag,
+		DownloadBaseURL:   *downloadBase,
+		TrustedKeys:       trusted,
+		ExpectedKeyID:     expectedKey,
+		AllowTestOnly:     *allowTest,
+		RequireFullMatrix: *requireFull,
+		ArchiveLimits:     limits,
 	}
-	if err := releaseverify.ValidateAllManifestTargets(manifest, releaseverify.ManifestValidationOptions{
-		ExpectedRepo:    *repoSlug,
-		ExpectedTag:     *tag,
-		DownloadBaseURL: *downloadBase,
-		AllowTestOnly:   *allowTest,
-	}); err != nil {
+	res, err := releaseverify.VerifyOfflineReleaseDir(verifyOpts)
+	if err != nil {
 		return err
 	}
 
-	ranMatrix := false
 	ranNegativeControls := false
-	if *verifyMatrix || *verifyNegative {
-		var err error
-		ranMatrix, ranNegativeControls, err = verifyOverLoopback(ctx, *dir, *repoSlug, *tag, trusted, *allowTest, *verifyMatrix, *verifyNegative)
-		if err != nil {
+	if *verifyNegative {
+		if err := runOfflineNegativeControls(*dir, res.Manifest, verifyOpts); err != nil {
 			return err
 		}
+		ranNegativeControls = true
 	}
 
-	fmt.Printf("verified %s (%d targets, key_id=%s, test_only=%t, matrix_e2e=%t, negative_controls=%t)\n",
-		manifest.Tag, len(manifest.Targets), manifest.KeyID, manifest.TestOnly, ranMatrix, ranNegativeControls)
+	fmt.Printf("verified %s (%d targets, key_id=%s, test_only=%t, full_matrix=%t, roles=%s, sums=%t, negative_controls=%t)\n",
+		res.Manifest.Tag,
+		len(res.Manifest.Targets),
+		res.Manifest.KeyID,
+		res.Manifest.TestOnly,
+		*requireFull,
+		strings.Join(res.RolesVerified, ","),
+		res.SumsVerified,
+		ranNegativeControls,
+	)
 	return nil
 }
 
-// runVerifyNative exercises an ephemeral test-signed manifest + loopback
-// releaseverify.Client.DownloadAndStage against one newly built platform archive
-// on its native build runner, proving both control-plane and join role extraction,
-// Mach-O/ELF headers, inner digests, and live `--version` execution on actual binaries.
-func runVerifyNative(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("verify-native", flag.ContinueOnError)
-	repoRoot := fs.String("repo-root", ".", "wefty repository root")
-	archivesDir := fs.String("archives-dir", "", "directory containing the built platform archive")
-	tag := fs.String("tag", "", "release tag")
-	commit := fs.String("commit", "", "40-char lowercase hex git commit")
-	goos := fs.String("goos", runtime.GOOS, "target GOOS")
-	goarch := fs.String("goarch", runtime.GOARCH, "target GOARCH")
-	execVersion := fs.Bool("exec-version", true, "execute staged native binaries with --version and assert exact tag output")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	goVer, err := releasepkg.ReadGoModVersion(*repoRoot)
+// runOfflineNegativeControls validates fail-closed offline verification error
+// categories against isolated temporary copies without any HTTP server or extraction.
+func runOfflineNegativeControls(srcDir string, manifest releaseverify.Manifest, baseOpts releaseverify.OfflineVerifyOptions) error {
+	rawManifest, err := releaseverify.ReadBoundedRegularFile(filepath.Join(srcDir, releaseverify.ManifestFilename), releaseverify.MaxManifestBytes, "release manifest", releaseverify.ErrManifestInvalid)
 	if err != nil {
 		return err
 	}
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	rawSig, err := releaseverify.ReadBoundedRegularFile(filepath.Join(srcDir, releaseverify.ManifestSignatureFilename), releaseverify.MaxSignatureBytes, "release manifest signature", releaseverify.ErrSignatureInvalid)
 	if err != nil {
 		return err
 	}
-	sshPub, err := ssh.NewPublicKey(pub)
+
+	platforms := make([]string, 0, len(manifest.Targets))
+	for p := range manifest.Targets {
+		platforms = append(platforms, p)
+	}
+	sort.Strings(platforms)
+	if len(platforms) == 0 {
+		return errors.New("negative controls require at least one target")
+	}
+	sampleTarget := manifest.Targets[platforms[0]]
+
+	tmp, err := os.MkdirTemp("", "wefty-offline-neg-*")
 	if err != nil {
 		return err
 	}
-	trusted := []releaseverify.TrustedKey{{
-		ID:        "wefty-native-ci-ephemeral",
-		PublicKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub))),
+	defer os.RemoveAll(tmp)
+
+	// Negative 1: tampered manifest fails signature verification.
+	d1 := filepath.Join(tmp, "tampered-manifest")
+	if err := os.MkdirAll(d1, 0o700); err != nil {
+		return err
+	}
+	tamperedCommit := strings.Repeat("0", 40)
+	if manifest.Commit == tamperedCommit {
+		tamperedCommit = strings.Repeat("1", 40)
+	}
+	tamperedManifest := bytes.Replace(rawManifest, []byte(manifest.Commit), []byte(tamperedCommit), 1)
+	if err := os.WriteFile(filepath.Join(d1, releaseverify.ManifestFilename), tamperedManifest, 0o600); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(d1, releaseverify.ManifestSignatureFilename), rawSig, 0o600); err != nil {
+		return err
+	}
+	o1 := baseOpts
+	o1.Dir = d1
+	o1.RequireFullMatrix = false
+	if _, err := releaseverify.VerifyOfflineReleaseDir(o1); !errors.Is(err, releaseverify.ErrSignatureInvalid) {
+		return fmt.Errorf("negative control failed (tampered manifest): want ErrSignatureInvalid, got %v", err)
+	}
+
+	// Negative 2: tampered archive fails via streaming bounded copy with 1 flipped byte.
+	d2 := filepath.Join(tmp, "tampered-archive")
+	if err := os.MkdirAll(d2, 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(d2, releaseverify.ManifestFilename), rawManifest, 0o600); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(d2, releaseverify.ManifestSignatureFilename), rawSig, 0o600); err != nil {
+		return err
+	}
+	for _, p := range platforms {
+		t := manifest.Targets[p]
+		srcPath := filepath.Join(srcDir, t.Archive)
+		dstPath := filepath.Join(d2, t.Archive)
+		limit := baseOpts.ArchiveLimits.WithDefaults().MaxCompressedBytes
+		if t.Size > 0 && t.Size < limit {
+			limit = t.Size
+		}
+		flipFirst := t.Archive == sampleTarget.Archive
+		if err := copyBoundedArchiveForTest(srcPath, dstPath, limit, flipFirst); err != nil {
+			return err
+		}
+	}
+	o2 := baseOpts
+	o2.Dir = d2
+	o2.RequireFullMatrix = false
+	if _, err := releaseverify.VerifyOfflineReleaseDir(o2); err == nil || (!errors.Is(err, releaseverify.ErrDigestMismatch) && !errors.Is(err, releaseverify.ErrArchiveTrailerInvalid)) {
+		return fmt.Errorf("negative control failed (tampered archive): want ErrDigestMismatch or ErrArchiveTrailerInvalid, got %v", err)
+	}
+
+	// Negative 3: untrusted key fails signature verification.
+	otherPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return err
+	}
+	otherSSH, err := ssh.NewPublicKey(otherPub)
+	if err != nil {
+		return err
+	}
+	o3 := baseOpts
+	o3.TrustedKeys = []releaseverify.TrustedKey{{
+		ID:        baseOpts.ExpectedKeyID,
+		PublicKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(otherSSH))),
 		Status:    releaseverify.KeyActive,
 		Role:      releaseverify.KeyRoleRelease,
 	}}
-
-	tmp, err := os.MkdirTemp("", "wefty-native-verify-*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(tmp)
-
-	serveDir := filepath.Join(tmp, "serve")
-	if err := os.MkdirAll(serveDir, 0o700); err != nil {
-		return err
+	if _, err := releaseverify.VerifyOfflineReleaseDir(o3); !errors.Is(err, releaseverify.ErrSignatureInvalid) {
+		return fmt.Errorf("negative control failed (untrusted key): want ErrSignatureInvalid, got %v", err)
 	}
 
-	limits := effectiveToolArchiveLimits()
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rel := strings.TrimPrefix(r.URL.Path, "/download/"+*tag+"/")
-		if rel == r.URL.Path || strings.Contains(rel, "/") || strings.Contains(rel, "..") {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		maxBytes := limits.MaxCompressedBytes
-		kind := "compressed archive"
-		switch rel {
-		case releaseverify.ManifestFilename:
-			maxBytes = releaseverify.MaxManifestBytes
-			kind = "release manifest"
-		case releaseverify.ManifestSignatureFilename:
-			maxBytes = releaseverify.MaxSignatureBytes
-			kind = "release manifest signature"
-		}
-		f, limited, _, openErr := releaseverify.OpenBoundedRegularFile(filepath.Join(serveDir, rel), maxBytes, kind)
-		if openErr != nil {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		defer f.Close()
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.Copy(w, limited)
-	}))
-	defer srv.Close()
-
-	// Copy only the target archive into an isolated single-target dir via bounded stream copy.
-	singleArchiveDir := filepath.Join(tmp, "single-archive")
-	if err := os.MkdirAll(singleArchiveDir, 0o700); err != nil {
-		return err
+	// Negative 4: mismatched requested tag fails manifest identity validation.
+	o4 := baseOpts
+	o4.ExpectedTag = "v9.9.9"
+	if manifest.Tag == o4.ExpectedTag {
+		o4.ExpectedTag = "v9.9.8"
 	}
-	archiveName := releaseverify.ArchiveName(*tag, *goos, *goarch)
-	if _, err := releaseverify.CopyBoundedRegularFile(
-		filepath.Join(*archivesDir, archiveName),
-		filepath.Join(singleArchiveDir, archiveName),
-		limits.MaxCompressedBytes,
-		0o600,
-		"compressed archive",
-	); err != nil {
-		return fmt.Errorf("copy %s: %w", archiveName, err)
+	if _, err := releaseverify.VerifyOfflineReleaseDir(o4); !errors.Is(err, releaseverify.ErrManifestInvalid) {
+		return fmt.Errorf("negative control failed (wrong tag): want ErrManifestInvalid, got %v", err)
 	}
 
-	if _, err := releasepkg.AssembleRelease(releasepkg.AssembleOptions{
-		Repo:            releaseverify.DefaultRepo,
-		Tag:             *tag,
-		Commit:          *commit,
-		GoVersion:       goVer,
-		PublishedAt:     time.Now().UTC(),
-		DownloadBaseURL: srv.URL + "/download",
-		KeyID:           trusted[0].ID,
-		PrivateKey:      priv,
-		TrustedKeys:     trusted,
-		TestOnly:        true,
-		ArchivesDir:     singleArchiveDir,
-		OutputDir:       serveDir,
-		ArchiveLimits:   limits,
-	}); err != nil {
-		return err
+	// Negative 5: unsupported Windows target in manifest fails closed.
+	winManifest := manifest
+	winManifest.Targets = map[string]releaseverify.TargetAsset{"windows/amd64": sampleTarget}
+	if err := releaseverify.ValidateAllManifestTargets(winManifest, releaseverify.ManifestValidationOptions{
+		ExpectedRepo:    baseOpts.ExpectedRepo,
+		ExpectedTag:     baseOpts.ExpectedTag,
+		DownloadBaseURL: baseOpts.DownloadBaseURL,
+		AllowTestOnly:   baseOpts.AllowTestOnly,
+	}); !errors.Is(err, releaseverify.ErrUnsupportedPlatform) {
+		return fmt.Errorf("negative control failed (windows target): want ErrUnsupportedPlatform, got %v", err)
 	}
 
-	client := &releaseverify.Client{
-		Repo:              releaseverify.DefaultRepo,
-		DownloadBaseURL:   srv.URL + "/download",
-		Keys:              trusted,
-		GOOS:              *goos,
-		GOARCH:            *goarch,
-		AllowTestOnly:     true,
-		AllowLoopbackHTTP: true,
-		ArchiveLimits:     limits,
+	// Negative 6: empty targets map fails manifest validation.
+	emptyManifest := manifest
+	emptyManifest.Targets = map[string]releaseverify.TargetAsset{}
+	if err := releaseverify.ValidateAllManifestTargets(emptyManifest, releaseverify.ManifestValidationOptions{
+		ExpectedRepo:    baseOpts.ExpectedRepo,
+		ExpectedTag:     baseOpts.ExpectedTag,
+		DownloadBaseURL: baseOpts.DownloadBaseURL,
+		AllowTestOnly:   baseOpts.AllowTestOnly,
+	}); !errors.Is(err, releaseverify.ErrManifestInvalid) {
+		return fmt.Errorf("negative control failed (empty targets): want ErrManifestInvalid, got %v", err)
 	}
 
-	for _, role := range []struct {
-		name string
-		bins []string
-	}{
-		{"control-plane", releaseverify.AllReleaseBinaries},
-		{"join", []string{"wefty", "wefty-agent"}},
-	} {
-		stage := filepath.Join(tmp, "stage-"+role.name)
-		binDir := filepath.Join(stage, "bins")
-		skillDir := filepath.Join(stage, "skills")
-		workDir := filepath.Join(stage, "work")
-		for _, d := range []string{binDir, skillDir, workDir} {
-			if err := os.MkdirAll(d, 0o700); err != nil {
-				return err
-			}
-		}
-		if _, err := client.DownloadAndStage(ctx, releaseverify.StageRequest{
-			Tag:              *tag,
-			RequiredBinaries: role.bins,
-			BinariesDir:      binDir,
-			SkillsDir:        skillDir,
-			WorkDir:          workDir,
-		}); err != nil {
-			return fmt.Errorf("role %s stage failed: %w", role.name, err)
-		}
-		if err := assertRoleStagingContents(binDir, skillDir, role.name, role.bins); err != nil {
-			return err
-		}
-		if *execVersion && *goos == runtime.GOOS && *goarch == runtime.GOARCH {
-			for _, bin := range role.bins {
-				cmd := exec.CommandContext(ctx, filepath.Join(binDir, bin), "--version")
-				cmd.Env = []string{"HOME=" + stage, "PATH=/usr/bin:/bin"}
-				out, err := cmd.CombinedOutput()
-				if err != nil {
-					return fmt.Errorf("native %s --version failed: %w: %s", bin, err, strings.TrimSpace(string(out)))
-				}
-				if got := strings.TrimSpace(string(out)); got != *tag {
-					return fmt.Errorf("native %s --version = %q, want %q", bin, got, *tag)
-				}
-			}
-		}
-	}
-	fmt.Printf("verified native %s/%s (%s, control-plane+join roles, exec_version=%t)\n", *goos, *goarch, *tag, *execVersion && *goos == runtime.GOOS && *goarch == runtime.GOARCH)
 	return nil
 }
 
-func verifyOverLoopback(ctx context.Context, assembledDir, repoSlug, tag string, trusted []releaseverify.TrustedKey, allowTest, runMatrix, runNegatives bool) (bool, bool, error) {
-	limits := effectiveToolArchiveLimits()
-	rawManifest, err := releaseverify.ReadBoundedRegularFile(filepath.Join(assembledDir, releaseverify.ManifestFilename), releaseverify.MaxManifestBytes, "release manifest")
-	if err != nil {
-		return false, false, err
-	}
-	rawSig, err := releaseverify.ReadBoundedRegularFile(filepath.Join(assembledDir, releaseverify.ManifestSignatureFilename), releaseverify.MaxSignatureBytes, "release manifest signature")
-	if err != nil {
-		return false, false, err
-	}
-	manifest, err := releaseverify.ParseManifestStrictly(rawManifest)
-	if err != nil {
-		return false, false, err
-	}
-
-	// Re-sign an isolated copy bound to our local loopback server URL using an
-	// ephemeral key so DownloadAndStage exercises full HTTP + signature + hash +
-	// confined extraction + Mach-O/ELF header + role checks against the exact
-	// real archives produced by the matrix.
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return false, false, err
-	}
-	sshPub, err := ssh.NewPublicKey(pub)
-	if err != nil {
-		return false, false, err
-	}
-	loopbackKey := releaseverify.TrustedKey{
-		ID:        "wefty-loopback-verify",
-		PublicKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub))),
-		Status:    releaseverify.KeyActive,
-		Role:      releaseverify.KeyRoleRelease,
-	}
-
-	type boundedArchiveRef struct {
-		path     string
-		maxBytes int64
-	}
-	assets := map[string][]byte{}
-	archiveRefs := map[string]boundedArchiveRef{}
-	corruptArchiveURL := ""
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if body, ok := assets[r.URL.Path]; ok {
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(body)
-			return
-		}
-		if ref, ok := archiveRefs[r.URL.Path]; ok {
-			f, limited, _, openErr := releaseverify.OpenBoundedRegularFile(ref.path, ref.maxBytes, "compressed archive")
-			if openErr != nil {
-				w.WriteHeader(http.StatusInternalServerError)
-				return
-			}
-			defer f.Close()
-			w.WriteHeader(http.StatusOK)
-			var dst io.Writer = w
-			if r.URL.Path == corruptArchiveURL {
-				dst = &corruptFirstByteWriter{w: w}
-			}
-			_, _ = io.Copy(dst, limited)
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer srv.Close()
-
-	loopManifest := manifest
-	loopManifest.KeyID = loopbackKey.ID
-	loopManifest.Targets = make(map[string]releaseverify.TargetAsset, len(manifest.Targets))
-	manifestPlatforms := make([]string, 0, len(manifest.Targets))
-	for platform := range manifest.Targets {
-		manifestPlatforms = append(manifestPlatforms, platform)
-	}
-	sort.Strings(manifestPlatforms)
-	for _, platform := range manifestPlatforms {
-		target := manifest.Targets[platform]
-		target.URL = releaseverify.FixedTagAssetURL(srv.URL+"/download", tag, target.Archive)
-		loopManifest.Targets[platform] = target
-		archiveLimit := limits.MaxCompressedBytes
-		if target.Size > 0 && target.Size < archiveLimit {
-			archiveLimit = target.Size
-		}
-		archivePath := filepath.Join(assembledDir, target.Archive)
-		// Validate regular-file and compressed byte limit upfront before any read/serve.
-		f, _, _, openErr := releaseverify.OpenBoundedRegularFile(archivePath, archiveLimit, "compressed archive")
-		if openErr != nil {
-			return false, false, fmt.Errorf("open %s: %w", target.Archive, openErr)
-		}
-		_ = f.Close()
-		archiveRefs["/download/"+tag+"/"+target.Archive] = boundedArchiveRef{
-			path:     archivePath,
-			maxBytes: archiveLimit,
-		}
-	}
-	loopRawManifest, err := json.MarshalIndent(loopManifest, "", "  ")
-	if err != nil {
-		return false, false, err
-	}
-	loopRawManifest = append(loopRawManifest, '\n')
-	loopSig, err := releaseverify.SignSSHSig(priv, loopRawManifest)
-	if err != nil {
-		return false, false, err
-	}
-	assets["/download/"+tag+"/"+releaseverify.ManifestFilename] = loopRawManifest
-	assets["/download/"+tag+"/"+releaseverify.ManifestSignatureFilename] = loopSig
-
-	// Confirm original manifest signature also verified against caller's trusted key.
-	if _, err := releaseverify.VerifySSHSig(rawManifest, rawSig, trusted, manifest.KeyID, time.Now()); err != nil {
-		return false, false, err
-	}
-
-	tmp, err := os.MkdirTemp("", "wefty-matrix-verify-*")
-	if err != nil {
-		return false, false, err
-	}
-	defer os.RemoveAll(tmp)
-
-	ranMatrix := false
-	if runMatrix {
-		for _, platform := range releaseverify.SupportedPlatforms {
-			if _, ok := loopManifest.Targets[platform]; !ok {
-				return false, false, fmt.Errorf("assembled matrix missing required platform %s", platform)
-			}
-			goos, goarch, _ := strings.Cut(platform, "/")
-			client := &releaseverify.Client{
-				Repo:              repoSlug,
-				DownloadBaseURL:   srv.URL + "/download",
-				Keys:              []releaseverify.TrustedKey{loopbackKey},
-				GOOS:              goos,
-				GOARCH:            goarch,
-				AllowTestOnly:     allowTest,
-				AllowLoopbackHTTP: true,
-				ArchiveLimits:     limits,
-			}
-			for _, role := range []struct {
-				name string
-				bins []string
-			}{
-				{"control-plane", releaseverify.AllReleaseBinaries},
-				{"join", []string{"wefty", "wefty-agent"}},
-			} {
-				stage := filepath.Join(tmp, goos+"-"+goarch+"-"+role.name)
-				binDir := filepath.Join(stage, "bins")
-				skillDir := filepath.Join(stage, "skills")
-				workDir := filepath.Join(stage, "work")
-				for _, d := range []string{binDir, skillDir, workDir} {
-					if err := os.MkdirAll(d, 0o700); err != nil {
-						return false, false, err
-					}
-				}
-				if _, err := client.DownloadAndStage(ctx, releaseverify.StageRequest{
-					Tag:              tag,
-					RequiredBinaries: role.bins,
-					BinariesDir:      binDir,
-					SkillsDir:        skillDir,
-					WorkDir:          workDir,
-				}); err != nil {
-					return false, false, fmt.Errorf("matrix verify %s (%s): %w", platform, role.name, err)
-				}
-				if err := assertRoleStagingContents(binDir, skillDir, role.name, role.bins); err != nil {
-					return false, false, fmt.Errorf("matrix verify %s (%s): %w", platform, role.name, err)
-				}
-			}
-		}
-		ranMatrix = true
-	}
-
-	ranNegatives := false
-	if runNegatives {
-		if len(manifestPlatforms) == 0 {
-			return ranMatrix, false, errors.New("cannot run negative controls on manifest with no targets")
-		}
-		negPlatform := manifestPlatforms[0]
-		negOS, negArch, _ := strings.Cut(negPlatform, "/")
-		makeStage := func(label string) (string, string, string, error) {
-			s := filepath.Join(tmp, "neg-"+label)
-			b, sk, w := filepath.Join(s, "bins"), filepath.Join(s, "skills"), filepath.Join(s, "work")
-			for _, d := range []string{b, sk, w} {
-				if err := os.MkdirAll(d, 0o700); err != nil {
-					return "", "", "", err
-				}
-			}
-			return b, sk, w, nil
-		}
-		negClient := &releaseverify.Client{
-			Repo:              repoSlug,
-			DownloadBaseURL:   srv.URL + "/download",
-			Keys:              []releaseverify.TrustedKey{loopbackKey},
-			GOOS:              negOS,
-			GOARCH:            negArch,
-			AllowTestOnly:     allowTest,
-			AllowLoopbackHTTP: true,
-			ArchiveLimits:     limits,
-		}
-
-		// Negative 1: tampered manifest fails signature before extraction.
-		origManifest := assets["/download/"+tag+"/"+releaseverify.ManifestFilename]
-		tamperedCommit := strings.Repeat("0", 40)
-		if manifest.Commit == tamperedCommit {
-			tamperedCommit = strings.Repeat("1", 40)
-		}
-		assets["/download/"+tag+"/"+releaseverify.ManifestFilename] = bytes.Replace(origManifest, []byte(manifest.Commit), []byte(tamperedCommit), 1)
-		b, sk, w, err := makeStage("tampered-manifest")
-		if err != nil {
-			return ranMatrix, false, err
-		}
-		if _, err := negClient.DownloadAndStage(ctx, releaseverify.StageRequest{Tag: tag, RequiredBinaries: releaseverify.AllReleaseBinaries, BinariesDir: b, SkillsDir: sk, WorkDir: w}); err == nil {
-			return ranMatrix, false, errors.New("negative control failed: tampered manifest was accepted")
-		}
-		assets["/download/"+tag+"/"+releaseverify.ManifestFilename] = origManifest
-
-		// Negative 2: tampered archive fails SHA-256 before extraction (streamed, no whole-file read).
-		archiveKey := "/download/" + tag + "/" + releaseverify.ArchiveName(tag, negOS, negArch)
-		corruptArchiveURL = archiveKey
-		b, sk, w, err = makeStage("tampered-archive")
-		if err != nil {
-			return ranMatrix, false, err
-		}
-		if _, err := negClient.DownloadAndStage(ctx, releaseverify.StageRequest{Tag: tag, RequiredBinaries: releaseverify.AllReleaseBinaries, BinariesDir: b, SkillsDir: sk, WorkDir: w}); err == nil {
-			return ranMatrix, false, errors.New("negative control failed: tampered archive was accepted")
-		}
-		if entries, _ := os.ReadDir(b); len(entries) != 0 {
-			return ranMatrix, false, errors.New("negative control failed: tampered archive extracted files")
-		}
-		corruptArchiveURL = ""
-
-		// Negative 3: wrong/untrusted key fails verification.
-		wrongClient := *negClient
-		wrongClient.Keys = trusted // different key than loopbackKey
-		b, sk, w, err = makeStage("wrong-key")
-		if err != nil {
-			return ranMatrix, false, err
-		}
-		if _, err := wrongClient.DownloadAndStage(ctx, releaseverify.StageRequest{Tag: tag, RequiredBinaries: releaseverify.AllReleaseBinaries, BinariesDir: b, SkillsDir: sk, WorkDir: w}); err == nil {
-			return ranMatrix, false, errors.New("negative control failed: untrusted key was accepted")
-		}
-
-		// Negative 4: signed manifest served under a mismatched requested tag fails identity validation.
-		wrongTag := "v9.9.9"
-		if tag == wrongTag {
-			wrongTag = "v9.9.8"
-		}
-		assets["/download/"+wrongTag+"/"+releaseverify.ManifestFilename] = loopRawManifest
-		assets["/download/"+wrongTag+"/"+releaseverify.ManifestSignatureFilename] = loopSig
-		b, sk, w, err = makeStage("wrong-tag")
-		if err != nil {
-			return ranMatrix, false, err
-		}
-		if _, err := negClient.DownloadAndStage(ctx, releaseverify.StageRequest{Tag: wrongTag, RequiredBinaries: releaseverify.AllReleaseBinaries, BinariesDir: b, SkillsDir: sk, WorkDir: w}); err == nil {
-			return ranMatrix, false, errors.New("negative control failed: mismatched tag identity was accepted")
-		}
-		delete(assets, "/download/"+wrongTag+"/"+releaseverify.ManifestFilename)
-		delete(assets, "/download/"+wrongTag+"/"+releaseverify.ManifestSignatureFilename)
-
-		// Negative 5: unsupported platform (Windows) fails closed before extraction.
-		winClient := *negClient
-		winClient.GOOS = "windows"
-		winClient.GOARCH = "amd64"
-		b, sk, w, err = makeStage("wrong-platform")
-		if err != nil {
-			return ranMatrix, false, err
-		}
-		if _, err := winClient.DownloadAndStage(ctx, releaseverify.StageRequest{Tag: tag, RequiredBinaries: releaseverify.AllReleaseBinaries, BinariesDir: b, SkillsDir: sk, WorkDir: w}); err == nil {
-			return ranMatrix, false, errors.New("negative control failed: unsupported windows/amd64 target was accepted")
-		}
-		ranNegatives = true
-	}
-
-	return ranMatrix, ranNegatives, nil
-}
-
-func assertRoleStagingContents(binDir, skillDir, roleName string, wantBins []string) error {
-	entries, err := os.ReadDir(binDir)
+func copyBoundedArchiveForTest(srcPath, dstPath string, limit int64, flipFirstByte bool) error {
+	f, limited, _, err := releaseverify.OpenBoundedRegularFile(srcPath, limit, "compressed archive", releaseverify.ErrCompressedLimitExceeded)
 	if err != nil {
 		return err
 	}
-	if len(entries) != len(wantBins) {
-		return fmt.Errorf("role %s staged %d binaries, want %d", roleName, len(entries), len(wantBins))
+	defer f.Close()
+	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
 	}
-	for _, bin := range wantBins {
-		if _, err := os.Stat(filepath.Join(binDir, bin)); err != nil {
-			return fmt.Errorf("role %s missing staged binary %s: %w", roleName, bin, err)
-		}
+	var dst io.Writer = out
+	if flipFirstByte {
+		dst = &flipFirstByteWriter{w: out}
 	}
-	if roleName == "join" {
-		for _, forbidden := range []string{"wefty-l1", "wefty-l3"} {
-			if _, err := os.Stat(filepath.Join(binDir, forbidden)); !os.IsNotExist(err) {
-				return fmt.Errorf("join role must not stage %s", forbidden)
-			}
-		}
+	_, copyErr := io.Copy(dst, limited)
+	closeErr := out.Close()
+	if copyErr != nil {
+		return copyErr
 	}
-	if _, err := os.Stat(filepath.Join(skillDir, "wefty", "SKILL.md")); err != nil {
-		return fmt.Errorf("role %s missing staged skill: %w", roleName, err)
+	return closeErr
+}
+
+type flipFirstByteWriter struct {
+	w       io.Writer
+	flipped bool
+}
+
+func (f *flipFirstByteWriter) Write(p []byte) (int, error) {
+	if !f.flipped && len(p) > 0 {
+		buf := append([]byte(nil), p...)
+		buf[0] ^= 0xff
+		f.flipped = true
+		return f.w.Write(buf)
 	}
-	return nil
+	return f.w.Write(p)
 }

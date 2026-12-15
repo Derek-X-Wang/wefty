@@ -88,47 +88,47 @@ func VerifySSHSig(payload, armoredSig []byte, keys []TrustedKey, expectedKeyID s
 		return VerifySignatureResult{}, ErrNoTrustedKeys
 	}
 	if strings.TrimSpace(expectedKeyID) == "" {
-		return VerifySignatureResult{}, errors.New("manifest key_id must not be empty")
+		return VerifySignatureResult{}, fmt.Errorf("%w: manifest key_id must not be empty", ErrSignatureInvalid)
 	}
 	block, rest := pem.Decode(armoredSig)
 	if block == nil || block.Type != sshSigPEMType {
-		return VerifySignatureResult{}, errors.New("invalid SSH signature armor")
+		return VerifySignatureResult{}, fmt.Errorf("%w: invalid SSH signature armor", ErrSignatureInvalid)
 	}
 	if len(bytes.TrimSpace(rest)) != 0 {
-		return VerifySignatureResult{}, errors.New("unexpected trailing data after SSH signature armor")
+		return VerifySignatureResult{}, fmt.Errorf("%w: unexpected trailing data after SSH signature armor", ErrSignatureInvalid)
 	}
 	if len(block.Bytes) < len(sshSigMagic) || string(block.Bytes[:len(sshSigMagic)]) != sshSigMagic {
-		return VerifySignatureResult{}, errors.New("invalid SSHSIG magic header")
+		return VerifySignatureResult{}, fmt.Errorf("%w: invalid SSHSIG magic header", ErrSignatureInvalid)
 	}
 	var wire sshSigWire
 	if err := ssh.Unmarshal(block.Bytes[len(sshSigMagic):], &wire); err != nil {
-		return VerifySignatureResult{}, fmt.Errorf("decode SSHSIG blob: %w", err)
+		return VerifySignatureResult{}, fmt.Errorf("%w: decode SSHSIG blob: %v", ErrSignatureInvalid, err)
 	}
 	if wire.Version != sshSigVersion {
-		return VerifySignatureResult{}, fmt.Errorf("unsupported SSHSIG version %d", wire.Version)
+		return VerifySignatureResult{}, fmt.Errorf("%w: unsupported SSHSIG version %d", ErrSignatureInvalid, wire.Version)
 	}
 	if wire.Namespace != SSHSigNamespace {
-		return VerifySignatureResult{}, fmt.Errorf("SSHSIG namespace %q does not match %q", wire.Namespace, SSHSigNamespace)
+		return VerifySignatureResult{}, fmt.Errorf("%w: SSHSIG namespace %q does not match %q", ErrSignatureInvalid, wire.Namespace, SSHSigNamespace)
 	}
 	if wire.Reserved != "" {
-		return VerifySignatureResult{}, errors.New("SSHSIG reserved field must be empty")
+		return VerifySignatureResult{}, fmt.Errorf("%w: SSHSIG reserved field must be empty", ErrSignatureInvalid)
 	}
 	if wire.HashAlgorithm != sshSigHashAlgo {
-		return VerifySignatureResult{}, fmt.Errorf("unsupported SSHSIG hash algorithm %q (want %s)", wire.HashAlgorithm, sshSigHashAlgo)
+		return VerifySignatureResult{}, fmt.Errorf("%w: unsupported SSHSIG hash algorithm %q (want %s)", ErrSignatureInvalid, wire.HashAlgorithm, sshSigHashAlgo)
 	}
 	embeddedPub, err := ssh.ParsePublicKey(wire.PublicKey)
 	if err != nil {
-		return VerifySignatureResult{}, fmt.Errorf("parse SSHSIG public key: %w", err)
+		return VerifySignatureResult{}, fmt.Errorf("%w: parse SSHSIG public key: %v", ErrSignatureInvalid, err)
 	}
 	if embeddedPub.Type() != ssh.KeyAlgoED25519 {
-		return VerifySignatureResult{}, fmt.Errorf("unsupported SSHSIG key type %q (want %s)", embeddedPub.Type(), ssh.KeyAlgoED25519)
+		return VerifySignatureResult{}, fmt.Errorf("%w: unsupported SSHSIG key type %q (want %s)", ErrSignatureInvalid, embeddedPub.Type(), ssh.KeyAlgoED25519)
 	}
 	var sig ssh.Signature
 	if err := ssh.Unmarshal(wire.Signature, &sig); err != nil {
-		return VerifySignatureResult{}, fmt.Errorf("decode SSHSIG inner signature: %w", err)
+		return VerifySignatureResult{}, fmt.Errorf("%w: decode SSHSIG inner signature: %v", ErrSignatureInvalid, err)
 	}
 	if sig.Format != ssh.KeyAlgoED25519 {
-		return VerifySignatureResult{}, fmt.Errorf("unsupported SSHSIG signature format %q", sig.Format)
+		return VerifySignatureResult{}, fmt.Errorf("%w: unsupported SSHSIG signature format %q", ErrSignatureInvalid, sig.Format)
 	}
 
 	var matchedKey *TrustedKey
@@ -149,14 +149,14 @@ func VerifySSHSig(payload, armoredSig []byte, keys []TrustedKey, expectedKeyID s
 		}
 	}
 	if matchedKey == nil {
-		return VerifySignatureResult{}, fmt.Errorf("signing key %q is not in the trusted keyset or does not match signature public key", expectedKeyID)
+		return VerifySignatureResult{}, fmt.Errorf("%w: signing key %q is not in the trusted keyset or does not match signature public key", ErrSignatureInvalid, expectedKeyID)
 	}
 	if err := matchedKey.EffectiveAt(at); err != nil {
 		return VerifySignatureResult{}, err
 	}
 	signed := buildSSHSigSignedData(SSHSigNamespace, payload)
 	if err := matchedPub.Verify(signed, &sig); err != nil {
-		return VerifySignatureResult{}, fmt.Errorf("release manifest signature verification failed: %w", err)
+		return VerifySignatureResult{}, fmt.Errorf("%w: release manifest signature verification failed: %v", ErrSignatureInvalid, err)
 	}
 	result := VerifySignatureResult{Key: *matchedKey}
 	if matchedKey.Status == KeyRetiring {

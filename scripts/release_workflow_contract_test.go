@@ -2,6 +2,7 @@ package scripts
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -41,7 +42,7 @@ func TestReleaseWorkflowValidateIsReadOnlyAndSecretless(t *testing.T) {
 	text := string(raw)
 
 	// Zero secrets, zero environments, zero release writes, zero privileged triggers,
-	// and zero non-shipped shell installer hooks in Stage 1A.
+	// and zero deferred installer/download/loopback hooks in the offline-only cut.
 	for _, forbidden := range []string{
 		"secrets.",
 		"gh release",
@@ -57,23 +58,28 @@ func TestReleaseWorkflowValidateIsReadOnlyAndSecretless(t *testing.T) {
 		"install.sh",
 		"test-install-release.sh",
 		"--install-template",
+		"verify-native",
+		"--verify-all-targets",
 	} {
 		if strings.Contains(text, forbidden) {
 			t.Errorf("%s must not contain %q", path, forbidden)
 		}
 	}
 
-	// Stage 1A CI must build actual binaries across all four Unix targets and
-	// prove signature/hash/identity/role contents plus negative controls.
+	// Offline-only PR CI must run two independent real builds per target across all
+	// four Unix targets, prove reproducibility, assemble & verify offline with
+	// negative controls, and independently validate SHA256SUMS + OpenSSH ssh-keygen.
 	for _, required := range []string{
 		"linux/amd64",
 		"linux/arm64",
 		"darwin/arm64",
 		"darwin/amd64",
 		"build-target",
-		"verify-native",
+		"gocache-1",
+		"gocache-2",
+		"cmp -s",
+		"--check-native-version",
 		"--require-full-matrix",
-		"--verify-all-targets",
 		"--verify-negative-controls",
 		"sha256sum -c SHA256SUMS",
 		"ssh-keygen -Y verify",
@@ -179,7 +185,7 @@ func TestReleaseWorkflowInactiveTemplateContract(t *testing.T) {
 		"--install-template",
 	} {
 		if strings.Contains(text, forbidden) {
-			t.Errorf("template must not reference deferred Stage 1B installer asset %q", forbidden)
+			t.Errorf("template must not reference deferred device-phase installer asset %q", forbidden)
 		}
 	}
 
@@ -250,6 +256,22 @@ func TestReleaseWorkflowInactiveTemplateContract(t *testing.T) {
 			if strings.HasPrefix(step.Uses, "actions/setup-go@") && (step.With["go-version-file"] != "go.mod" || step.With["go-version"] != nil) {
 				t.Errorf("template job %s setup-go must use go-version-file: go.mod", jobName)
 			}
+		}
+	}
+}
+
+func TestReleaseWorkflowNoRuntimeCmdDependency(t *testing.T) {
+	// Ensure no production cmd/ binary depends on internal/releaseverify or internal/releasepkg
+	// in the offline-only packaging & verification cut.
+	cmd := exec.Command("go", "list", "-f", "{{.ImportPath}} {{join .Deps \" \"}}", "./cmd/...")
+	cmd.Dir = ".."
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list ./cmd/... failed: %v: %s", err, out)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if strings.Contains(line, "/internal/releaseverify") || strings.Contains(line, "/internal/releasepkg") {
+			t.Errorf("production cmd package must not depend on release packages in offline-only cut: %s", line)
 		}
 	}
 }

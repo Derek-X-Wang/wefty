@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -36,39 +37,47 @@ type TargetBuildOptions struct {
 	AppleNotarized bool
 	AppleTeamID    string
 	AllowTestTag   bool
+	// CheckNativeVersion, when true and GOOS/GOARCH match the host runner,
+	// executes each freshly built binary with --version and asserts stdout == Tag
+	// before archiving. Cross-built targets are reported as cross_built without execution.
+	CheckNativeVersion bool
 	// PrebuiltBinariesDir, when non-empty, packages already-built (e.g. Apple-signed)
 	// binaries from this directory instead of invoking `go build`.
 	PrebuiltBinariesDir string
 	// SkipExecHeaderCheck is test-only for synthetic non-ELF/Mach-O stand-ins.
 	SkipExecHeaderCheck bool
+	// ArchiveLimits overrides default member/archive byte caps (zero uses production defaults).
+	ArchiveLimits releaseverify.ArchiveLimits
 }
 
 // TargetMetadata records the packaged archive and inner file digests for one target.
 type TargetMetadata struct {
-	Platform       string                              `json:"platform"`
-	GOOS           string                              `json:"goos"`
-	GOARCH         string                              `json:"goarch"`
-	Archive        string                              `json:"archive"`
-	ArchivePath    string                              `json:"-"`
-	SHA256         string                              `json:"sha256"`
-	Size           int64                               `json:"size"`
-	AppleNotarized bool                                `json:"apple_notarized"`
-	AppleTeamID    string                              `json:"apple_team_id,omitempty"`
-	Binaries       map[string]releaseverify.FileDigest `json:"binaries"`
-	Skill          releaseverify.FileDigest            `json:"skill"`
+	Platform             string                              `json:"platform"`
+	GOOS                 string                              `json:"goos"`
+	GOARCH               string                              `json:"goarch"`
+	Archive              string                              `json:"archive"`
+	ArchivePath          string                              `json:"-"`
+	SHA256               string                              `json:"sha256"`
+	Size                 int64                               `json:"size"`
+	AppleNotarized       bool                                `json:"apple_notarized"`
+	AppleTeamID          string                              `json:"apple_team_id,omitempty"`
+	CrossBuilt           bool                                `json:"cross_built"`
+	NativeVersionChecked bool                                `json:"native_version_checked"`
+	Binaries             map[string]releaseverify.FileDigest `json:"binaries"`
+	Skill                releaseverify.FileDigest            `json:"skill"`
 }
 
 // BuildAndPackageTarget builds (or takes prebuilt) binaries for one supported
-// platform and writes a deterministic release .tar.gz into OutputDir.
+// platform and writes a deterministic release .tar.gz atomically into OutputDir.
 func BuildAndPackageTarget(ctx context.Context, opts TargetBuildOptions) (TargetMetadata, error) {
 	if !releaseverify.IsSupportedPlatform(opts.GOOS, opts.GOARCH) {
-		return TargetMetadata{}, fmt.Errorf("unsupported release target %s/%s (supported: %s)", opts.GOOS, opts.GOARCH, strings.Join(releaseverify.SupportedPlatforms, ", "))
+		return TargetMetadata{}, fmt.Errorf("%w: unsupported release target %s/%s (supported: %s)", releaseverify.ErrUnsupportedPlatform, opts.GOOS, opts.GOARCH, strings.Join(releaseverify.SupportedPlatforms, ", "))
 	}
 	if err := validateTag(opts.Tag, opts.AllowTestTag); err != nil {
 		return TargetMetadata{}, err
 	}
 	if !isHex40(opts.Commit) {
-		return TargetMetadata{}, fmt.Errorf("commit %q must be a 40-char lowercase hex SHA", opts.Commit)
+		return TargetMetadata{}, fmt.Errorf("%w: commit %q must be a 40-char lowercase hex SHA", releaseverify.ErrManifestInvalid, opts.Commit)
 	}
 	if opts.RepoRoot == "" || opts.OutputDir == "" {
 		return TargetMetadata{}, errors.New("repo root and output directory are required")
@@ -90,7 +99,42 @@ func BuildAndPackageTarget(ctx context.Context, opts TargetBuildOptions) (Target
 		}
 	}
 
-	return PackageTargetArchive(opts, binDir)
+	crossBuilt := opts.GOOS != runtime.GOOS || opts.GOARCH != runtime.GOARCH
+	nativeChecked := false
+	if opts.CheckNativeVersion && !crossBuilt {
+		if err := checkNativeBinaryVersions(ctx, binDir, opts.Tag); err != nil {
+			return TargetMetadata{}, err
+		}
+		nativeChecked = true
+	}
+
+	meta, err := PackageTargetArchive(opts, binDir)
+	if err != nil {
+		return TargetMetadata{}, err
+	}
+	meta.CrossBuilt = crossBuilt
+	meta.NativeVersionChecked = nativeChecked
+	return meta, nil
+}
+
+func checkNativeBinaryVersions(ctx context.Context, binDir, wantTag string) error {
+	isoHome, err := os.MkdirTemp("", "wefty-version-check-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(isoHome)
+	for _, bin := range releaseverify.AllReleaseBinaries {
+		cmd := exec.CommandContext(ctx, filepath.Join(binDir, bin), "--version")
+		cmd.Env = []string{"HOME=" + isoHome, "PATH=/usr/bin:/bin"}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("native %s --version failed: %w: %s", bin, err, strings.TrimSpace(string(out)))
+		}
+		if got := strings.TrimSpace(string(out)); got != wantTag {
+			return fmt.Errorf("native %s --version = %q, want %q", bin, got, wantTag)
+		}
+	}
+	return nil
 }
 
 func buildBinaries(ctx context.Context, repoRoot, outDir, tag, commit, goos, goarch string) error {
@@ -119,93 +163,181 @@ func buildBinaries(ctx context.Context, repoRoot, outDir, tag, commit, goos, goa
 	return nil
 }
 
+type countingWriter struct {
+	w     io.Writer
+	count int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.count += int64(n)
+	return n, err
+}
+
 // PackageTargetArchive creates a byte-deterministic .tar.gz for one target from
 // binaries in binDir plus repoRoot's skills/wefty/SKILL.md, LICENSE, and README.md.
+//
+// It streams inputs directly into a temporary archive in OutputDir without
+// buffering binaries or the whole archive in memory, enforces member/archive
+// byte caps, and atomically renames into place only on complete success so
+// failure never replaces a previous archive or leaves partial output.
 func PackageTargetArchive(opts TargetBuildOptions, binDir string) (TargetMetadata, error) {
-	type entry struct {
-		name string
-		data []byte
-		mode int64
+	if !releaseverify.IsSupportedPlatform(opts.GOOS, opts.GOARCH) {
+		return TargetMetadata{}, fmt.Errorf("%w: unsupported release target %s/%s", releaseverify.ErrUnsupportedPlatform, opts.GOOS, opts.GOARCH)
 	}
-	var entries []entry
-	binDigests := map[string]releaseverify.FileDigest{}
+	if err := os.MkdirAll(opts.OutputDir, 0o755); err != nil {
+		return TargetMetadata{}, err
+	}
+	limits := opts.ArchiveLimits.WithDefaults()
 
+	type fileSpec struct {
+		tarName string
+		srcPath string
+		mode    int64
+		kind    string
+		binName string
+	}
+	specs := make([]fileSpec, 0, len(releaseverify.AllReleaseBinaries)+3)
 	for _, name := range releaseverify.AllReleaseBinaries {
 		p := filepath.Join(binDir, name)
 		if !opts.SkipExecHeaderCheck {
-			if err := releaseverify.VerifyExecutablePlatform(p, opts.GOOS, opts.GOARCH); err != nil {
+			if err := releaseverify.VerifyExecutablePlatformFile(p, opts.GOOS, opts.GOARCH); err != nil {
 				return TargetMetadata{}, fmt.Errorf("built binary %s failed platform header check: %w", name, err)
 			}
 		}
-		data, err := os.ReadFile(p)
-		if err != nil {
-			return TargetMetadata{}, fmt.Errorf("read binary %s: %w", name, err)
-		}
-		if len(data) == 0 {
-			return TargetMetadata{}, fmt.Errorf("binary %s is empty", name)
-		}
-		binDigests[name] = digestOf(data)
-		entries = append(entries, entry{name: "bin/" + name, data: data, mode: 0o755})
+		specs = append(specs, fileSpec{
+			tarName: "bin/" + name,
+			srcPath: p,
+			mode:    0o755,
+			kind:    "binary " + name,
+			binName: name,
+		})
 	}
-
-	skillBytes, err := os.ReadFile(filepath.Join(opts.RepoRoot, filepath.FromSlash(releaseverify.SkillArchivePath)))
-	if err != nil {
-		return TargetMetadata{}, fmt.Errorf("read %s: %w", releaseverify.SkillArchivePath, err)
-	}
-	licenseBytes, err := os.ReadFile(filepath.Join(opts.RepoRoot, "LICENSE"))
-	if err != nil {
-		return TargetMetadata{}, fmt.Errorf("read LICENSE: %w", err)
-	}
-	readmeBytes, err := os.ReadFile(filepath.Join(opts.RepoRoot, "README.md"))
-	if err != nil {
-		return TargetMetadata{}, fmt.Errorf("read README.md: %w", err)
-	}
-
-	entries = append(entries,
-		entry{name: releaseverify.SkillArchivePath, data: skillBytes, mode: 0o644},
-		entry{name: "LICENSE", data: licenseBytes, mode: 0o644},
-		entry{name: "README.md", data: readmeBytes, mode: 0o644},
+	specs = append(specs,
+		fileSpec{
+			tarName: releaseverify.SkillArchivePath,
+			srcPath: filepath.Join(opts.RepoRoot, filepath.FromSlash(releaseverify.SkillArchivePath)),
+			mode:    0o644,
+			kind:    releaseverify.SkillArchivePath,
+		},
+		fileSpec{
+			tarName: "LICENSE",
+			srcPath: filepath.Join(opts.RepoRoot, "LICENSE"),
+			mode:    0o644,
+			kind:    "LICENSE",
+		},
+		fileSpec{
+			tarName: "README.md",
+			srcPath: filepath.Join(opts.RepoRoot, "README.md"),
+			mode:    0o644,
+			kind:    "README.md",
+		},
 	)
-	sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
+	sort.Slice(specs, func(i, j int) bool { return specs[i].tarName < specs[j].tarName })
 
-	var buf bytes.Buffer
-	gz, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	tmpFile, err := os.CreateTemp(opts.OutputDir, ".wefty-pkg-*.tar.gz")
+	if err != nil {
+		return TargetMetadata{}, err
+	}
+	tmpPath := tmpFile.Name()
+	defer func() {
+		if tmpFile != nil {
+			_ = tmpFile.Close()
+		}
+		if tmpPath != "" {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	archiveHasher := sha256.New()
+	cw := &countingWriter{w: io.MultiWriter(tmpFile, archiveHasher)}
+	gz, err := gzip.NewWriterLevel(cw, gzip.BestCompression)
 	if err != nil {
 		return TargetMetadata{}, err
 	}
 	gz.Header.ModTime = time.Time{}
 	gz.Header.OS = 255 // unknown/platform-independent for deterministic output
 	tw := tar.NewWriter(gz)
-	for _, e := range entries {
+
+	binDigests := map[string]releaseverify.FileDigest{}
+	var skillDigest releaseverify.FileDigest
+	var totalUncompressed int64
+
+	for _, sp := range specs {
+		f, limited, declaredSize, err := releaseverify.OpenBoundedRegularFile(sp.srcPath, limits.MaxEntryBytes, sp.kind, releaseverify.ErrEntryLimitExceeded)
+		if err != nil {
+			return TargetMetadata{}, fmt.Errorf("open %s: %w", sp.kind, err)
+		}
+		if declaredSize == 0 && (sp.binName != "" || sp.tarName == releaseverify.SkillArchivePath) {
+			_ = f.Close()
+			return TargetMetadata{}, fmt.Errorf("%w: %s is empty", releaseverify.ErrMissingArchiveEntry, sp.kind)
+		}
+		totalUncompressed += declaredSize
+		if totalUncompressed > limits.MaxDecompressedBytes {
+			_ = f.Close()
+			return TargetMetadata{}, fmt.Errorf("%w: packaged entries exceed limit (%d bytes)", releaseverify.ErrDecompressedLimitExceeded, limits.MaxDecompressedBytes)
+		}
 		hdr := &tar.Header{
-			Name:     e.name,
+			Name:     sp.tarName,
 			Typeflag: tar.TypeReg,
-			Mode:     e.mode,
-			Size:     int64(len(e.data)),
+			Mode:     sp.mode,
+			Size:     declaredSize,
 			ModTime:  time.Unix(0, 0).UTC(),
 			Format:   tar.FormatPAX,
 		}
 		if err := tw.WriteHeader(hdr); err != nil {
+			_ = f.Close()
 			return TargetMetadata{}, err
 		}
-		if _, err := tw.Write(e.data); err != nil {
-			return TargetMetadata{}, err
+		entryHasher := sha256.New()
+		n, copyErr := io.Copy(io.MultiWriter(tw, entryHasher), limited)
+		closeErr := f.Close()
+		if copyErr != nil {
+			return TargetMetadata{}, fmt.Errorf("stream %s: %w", sp.kind, copyErr)
+		}
+		if closeErr != nil {
+			return TargetMetadata{}, closeErr
+		}
+		if n != declaredSize {
+			return TargetMetadata{}, fmt.Errorf("file %s size changed during packaging: read %d, stat %d", sp.kind, n, declaredSize)
+		}
+		fd := releaseverify.FileDigest{
+			SHA256: hex.EncodeToString(entryHasher.Sum(nil)),
+			Size:   n,
+		}
+		if sp.binName != "" {
+			binDigests[sp.binName] = fd
+		} else if sp.tarName == releaseverify.SkillArchivePath {
+			skillDigest = fd
 		}
 	}
+
 	if err := tw.Close(); err != nil {
 		return TargetMetadata{}, err
 	}
 	if err := gz.Close(); err != nil {
 		return TargetMetadata{}, err
 	}
+	if cw.count > limits.MaxCompressedBytes {
+		return TargetMetadata{}, fmt.Errorf("%w: packaged archive size %d exceeds limit (%d bytes)", releaseverify.ErrCompressedLimitExceeded, cw.count, limits.MaxCompressedBytes)
+	}
+	if err := tmpFile.Chmod(0o644); err != nil {
+		return TargetMetadata{}, err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		return TargetMetadata{}, err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return TargetMetadata{}, err
+	}
+	tmpFile = nil
 
 	archiveName := releaseverify.ArchiveName(opts.Tag, opts.GOOS, opts.GOARCH)
 	archivePath := filepath.Join(opts.OutputDir, archiveName)
-	archiveBytes := buf.Bytes()
-	if err := os.WriteFile(archivePath, archiveBytes, 0o644); err != nil {
+	if err := os.Rename(tmpPath, archivePath); err != nil {
 		return TargetMetadata{}, err
 	}
-	archiveDigest := digestOf(archiveBytes)
+	tmpPath = ""
 
 	return TargetMetadata{
 		Platform:       opts.GOOS + "/" + opts.GOARCH,
@@ -213,12 +345,12 @@ func PackageTargetArchive(opts TargetBuildOptions, binDir string) (TargetMetadat
 		GOARCH:         opts.GOARCH,
 		Archive:        archiveName,
 		ArchivePath:    archivePath,
-		SHA256:         archiveDigest.SHA256,
-		Size:           archiveDigest.Size,
+		SHA256:         hex.EncodeToString(archiveHasher.Sum(nil)),
+		Size:           cw.count,
 		AppleNotarized: opts.AppleNotarized,
 		AppleTeamID:    opts.AppleTeamID,
 		Binaries:       binDigests,
-		Skill:          digestOf(skillBytes),
+		Skill:          skillDigest,
 	}, nil
 }
 
@@ -252,9 +384,11 @@ type AssembleResult struct {
 	SHA256SumsPath string
 }
 
-// AssembleRelease re-hashes all packaged platform archives and inner files directly
-// from disk, constructs the canonical manifest, signs it with OpenSSH SSHSIG,
-// verifies the signature back against TrustedKeys, and writes SHA256SUMS.
+// AssembleRelease validates every packaged platform archive through the shared
+// bounded streaming walker, signs the canonical manifest ONLY after all inputs
+// validate, self-verifies the signature and manifest, stages all outputs in a
+// hidden staging directory inside OutputDir, and atomically promotes them on
+// complete success so failure never replaces previous outputs or leaves partials.
 func AssembleRelease(opts AssembleOptions) (AssembleResult, error) {
 	if opts.Repo == "" {
 		opts.Repo = releaseverify.DefaultRepo
@@ -266,16 +400,16 @@ func AssembleRelease(opts AssembleOptions) (AssembleResult, error) {
 		return AssembleResult{}, err
 	}
 	if !isHex40(opts.Commit) {
-		return AssembleResult{}, fmt.Errorf("commit %q must be a 40-char lowercase hex SHA", opts.Commit)
+		return AssembleResult{}, fmt.Errorf("%w: commit %q must be a 40-char lowercase hex SHA", releaseverify.ErrManifestInvalid, opts.Commit)
 	}
 	if opts.KeyID == "" {
-		return AssembleResult{}, errors.New("key_id must not be empty")
+		return AssembleResult{}, fmt.Errorf("%w: key_id must not be empty", releaseverify.ErrManifestInvalid)
 	}
 	if len(opts.PrivateKey) != ed25519.PrivateKeySize {
-		return AssembleResult{}, errors.New("ed25519 private key is required")
+		return AssembleResult{}, fmt.Errorf("%w: ed25519 private key is required", releaseverify.ErrSignatureInvalid)
 	}
 	if len(opts.TrustedKeys) == 0 {
-		return AssembleResult{}, errors.New("trusted keys must include the signing public key for self-verification")
+		return AssembleResult{}, releaseverify.ErrNoTrustedKeys
 	}
 	if opts.OutputDir == "" {
 		return AssembleResult{}, errors.New("output directory is required")
@@ -293,10 +427,6 @@ func AssembleRelease(opts AssembleOptions) (AssembleResult, error) {
 		publishedAt = time.Now().UTC()
 	}
 
-	targets := map[string]releaseverify.TargetAsset{}
-	var skillDigest *releaseverify.FileDigest
-	sumEntries := map[string]string{}
-
 	expectedArchives := map[string]bool{}
 	for _, platform := range releaseverify.SupportedPlatforms {
 		goos, goarch, _ := strings.Cut(platform, "/")
@@ -312,60 +442,104 @@ func AssembleRelease(opts AssembleOptions) (AssembleResult, error) {
 			continue
 		}
 		if !expectedArchives[name] {
-			return AssembleResult{}, fmt.Errorf("unexpected or mislabeled archive %q in archives directory for tag %s", name, opts.Tag)
+			return AssembleResult{}, fmt.Errorf("%w: unexpected or mislabeled archive %q in archives directory for tag %s", releaseverify.ErrUnexpectedArchiveEntry, name, opts.Tag)
 		}
 	}
+
+	// Stage all output files in a hidden sibling staging directory inside OutputDir
+	// so any validation/signing/IO error cleans up completely without touching
+	// previously published outputs in OutputDir.
+	stageDir, err := os.MkdirTemp(opts.OutputDir, ".wefty-assemble-*")
+	if err != nil {
+		return AssembleResult{}, err
+	}
+	defer os.RemoveAll(stageDir)
+
+	copyArchives := filepath.Clean(opts.ArchivesDir) != filepath.Clean(opts.OutputDir)
+	stagedPromotions := make([]string, 0, len(releaseverify.SupportedPlatforms)+3)
+
+	targets := map[string]releaseverify.TargetAsset{}
+	var skillDigest *releaseverify.FileDigest
+	sumEntries := map[string]string{}
 
 	for _, platform := range releaseverify.SupportedPlatforms {
 		goos, goarch, _ := strings.Cut(platform, "/")
 		archiveName := releaseverify.ArchiveName(opts.Tag, goos, goarch)
 		archivePath := filepath.Join(opts.ArchivesDir, archiveName)
-		outArchivePath := ""
-		if filepath.Clean(opts.ArchivesDir) != filepath.Clean(opts.OutputDir) {
-			outArchivePath = filepath.Join(opts.OutputDir, archiveName)
+
+		var copyFile *os.File
+		var copyDst io.Writer
+		if copyArchives {
+			if _, statErr := os.Stat(archivePath); errors.Is(statErr, os.ErrNotExist) {
+				if opts.RequireFullMatrix {
+					return AssembleResult{}, fmt.Errorf("%w: missing required platform archive %s", releaseverify.ErrMissingArchiveEntry, archiveName)
+				}
+				continue
+			}
+			f, err := os.OpenFile(filepath.Join(stageDir, archiveName), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+			if err != nil {
+				return AssembleResult{}, err
+			}
+			copyFile = f
+			copyDst = f
 		}
-		ad, inspectedBins, inspectedSkill, err := inspectAndCopyArchive(archivePath, outArchivePath, goos, goarch, opts.ArchiveLimits)
+
+		insp, err := releaseverify.InspectArchiveFile(archivePath, goos, goarch, opts.ArchiveLimits, copyDst)
+		if copyFile != nil {
+			syncErr := copyFile.Sync()
+			closeErr := copyFile.Close()
+			if err == nil && syncErr != nil {
+				err = syncErr
+			}
+			if err == nil && closeErr != nil {
+				err = closeErr
+			}
+		}
 		if errors.Is(err, os.ErrNotExist) {
 			if opts.RequireFullMatrix {
-				return AssembleResult{}, fmt.Errorf("missing required platform archive %s", archiveName)
+				return AssembleResult{}, fmt.Errorf("%w: missing required platform archive %s", releaseverify.ErrMissingArchiveEntry, archiveName)
 			}
 			continue
 		}
 		if err != nil {
 			return AssembleResult{}, fmt.Errorf("inspect %s: %w", archiveName, err)
 		}
-		if skillDigest == nil {
-			copySkill := inspectedSkill
-			skillDigest = &copySkill
-		} else if *skillDigest != inspectedSkill {
-			return AssembleResult{}, fmt.Errorf("skill digest in %s differs from other targets", archiveName)
+		if copyArchives {
+			stagedPromotions = append(stagedPromotions, archiveName)
 		}
 
-		sumEntries[archiveName] = ad.SHA256
+		if skillDigest == nil {
+			copySkill := insp.Skill
+			skillDigest = &copySkill
+		} else if *skillDigest != insp.Skill {
+			return AssembleResult{}, fmt.Errorf("%w: skill digest in %s differs from other targets", releaseverify.ErrDigestMismatch, archiveName)
+		}
+
+		sumEntries[archiveName] = insp.ArchiveDigest.SHA256
 
 		notarized := opts.AppleNotarized != nil && opts.AppleNotarized[platform]
 		teamID := ""
 		if notarized {
 			if goos != "darwin" {
-				return AssembleResult{}, fmt.Errorf("apple_notarized is only valid for darwin targets, not %s", platform)
+				return AssembleResult{}, fmt.Errorf("%w: apple_notarized is only valid for darwin targets, not %s", releaseverify.ErrManifestInvalid, platform)
 			}
 			if strings.TrimSpace(opts.AppleTeamID) == "" {
-				return AssembleResult{}, errors.New("apple_notarized darwin target requires non-empty apple_team_id")
+				return AssembleResult{}, fmt.Errorf("%w: apple_notarized darwin target requires non-empty apple_team_id", releaseverify.ErrManifestInvalid)
 			}
 			teamID = opts.AppleTeamID
 		}
 		targets[platform] = releaseverify.TargetAsset{
 			Archive:        archiveName,
 			URL:            releaseverify.FixedTagAssetURL(opts.DownloadBaseURL, opts.Tag, archiveName),
-			SHA256:         ad.SHA256,
-			Size:           ad.Size,
+			SHA256:         insp.ArchiveDigest.SHA256,
+			Size:           insp.ArchiveDigest.Size,
 			AppleNotarized: notarized,
 			AppleTeamID:    teamID,
-			Binaries:       inspectedBins,
+			Binaries:       insp.Binaries,
 		}
 	}
 	if len(targets) == 0 || skillDigest == nil {
-		return AssembleResult{}, errors.New("no release archives found to assemble")
+		return AssembleResult{}, fmt.Errorf("%w: no release archives found to assemble", releaseverify.ErrMissingArchiveEntry)
 	}
 
 	manifest := releaseverify.Manifest{
@@ -391,30 +565,23 @@ func AssembleRelease(opts AssembleOptions) (AssembleResult, error) {
 	}
 	rawManifest = append(rawManifest, '\n')
 
-	sigBytes, err := releaseverify.SignSSHSig(opts.PrivateKey, rawManifest)
-	if err != nil {
-		return AssembleResult{}, err
-	}
-	// Fail-closed self-verification before writing artifacts.
-	if _, err := releaseverify.VerifySSHSig(rawManifest, sigBytes, opts.TrustedKeys, opts.KeyID, publishedAt); err != nil {
-		return AssembleResult{}, fmt.Errorf("self-verification of signed manifest failed: %w", err)
-	}
+	// Validate manifest invariants BEFORE signing.
 	if err := releaseverify.ValidateAllManifestTargets(manifest, releaseverify.ManifestValidationOptions{
 		ExpectedRepo:    opts.Repo,
 		ExpectedTag:     opts.Tag,
 		DownloadBaseURL: opts.DownloadBaseURL,
 		AllowTestOnly:   opts.TestOnly,
 	}); err != nil {
-		return AssembleResult{}, fmt.Errorf("manifest self-validation failed: %w", err)
+		return AssembleResult{}, fmt.Errorf("manifest pre-sign validation failed: %w", err)
 	}
 
-	manifestPath := filepath.Join(opts.OutputDir, releaseverify.ManifestFilename)
-	if err := os.WriteFile(manifestPath, rawManifest, 0o644); err != nil {
+	sigBytes, err := releaseverify.SignSSHSig(opts.PrivateKey, rawManifest)
+	if err != nil {
 		return AssembleResult{}, err
 	}
-	sigPath := filepath.Join(opts.OutputDir, releaseverify.ManifestSignatureFilename)
-	if err := os.WriteFile(sigPath, sigBytes, 0o644); err != nil {
-		return AssembleResult{}, err
+	// Fail-closed self-verification before promoting any artifact.
+	if _, err := releaseverify.VerifySSHSig(rawManifest, sigBytes, opts.TrustedKeys, opts.KeyID, publishedAt); err != nil {
+		return AssembleResult{}, fmt.Errorf("self-verification of signed manifest failed: %w", err)
 	}
 
 	sumEntries[releaseverify.ManifestFilename] = digestOf(rawManifest).SHA256
@@ -427,18 +594,52 @@ func AssembleRelease(opts AssembleOptions) (AssembleResult, error) {
 	for _, name := range names {
 		fmt.Fprintf(&sumBuf, "%s  %s\n", sumEntries[name], name)
 	}
-	sumsPath := filepath.Join(opts.OutputDir, "SHA256SUMS")
-	if err := os.WriteFile(sumsPath, sumBuf.Bytes(), 0o644); err != nil {
-		return AssembleResult{}, err
+
+	// Write all metadata files into stageDir with fsync before promoting anything.
+	metaFiles := []struct {
+		name string
+		data []byte
+	}{
+		{releaseverify.ManifestFilename, rawManifest},
+		{releaseverify.ManifestSignatureFilename, sigBytes},
+		{releaseverify.SHA256SumsFilename, sumBuf.Bytes()},
+	}
+	for _, mf := range metaFiles {
+		if err := writeSyncedFile(filepath.Join(stageDir, mf.name), mf.data, 0o644); err != nil {
+			return AssembleResult{}, err
+		}
+		stagedPromotions = append(stagedPromotions, mf.name)
 	}
 
-	result := AssembleResult{
-		Manifest:       manifest,
-		ManifestPath:   manifestPath,
-		SignaturePath:  sigPath,
-		SHA256SumsPath: sumsPath,
+	// Promote staged files atomically into OutputDir only after all checks pass.
+	for _, name := range stagedPromotions {
+		if err := os.Rename(filepath.Join(stageDir, name), filepath.Join(opts.OutputDir, name)); err != nil {
+			return AssembleResult{}, err
+		}
 	}
-	return result, nil
+
+	return AssembleResult{
+		Manifest:       manifest,
+		ManifestPath:   filepath.Join(opts.OutputDir, releaseverify.ManifestFilename),
+		SignaturePath:  filepath.Join(opts.OutputDir, releaseverify.ManifestSignatureFilename),
+		SHA256SumsPath: filepath.Join(opts.OutputDir, releaseverify.SHA256SumsFilename),
+	}, nil
+}
+
+func writeSyncedFile(path string, data []byte, mode os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // ParseOpenSSHPrivateKey parses an unencrypted OpenSSH Ed25519 private key file.
@@ -460,7 +661,7 @@ func ParseOpenSSHPrivateKey(pemBytes []byte) (ed25519.PrivateKey, string, error)
 
 // ReadGoModVersion extracts the `go X.Y.Z` version from go.mod.
 func ReadGoModVersion(repoRoot string) (string, error) {
-	raw, err := os.ReadFile(filepath.Join(repoRoot, "go.mod"))
+	raw, err := releaseverify.ReadBoundedRegularFile(filepath.Join(repoRoot, "go.mod"), releaseverify.MaxManifestBytes, "go.mod", releaseverify.ErrManifestInvalid)
 	if err != nil {
 		return "", err
 	}
@@ -471,172 +672,6 @@ func ReadGoModVersion(repoRoot string) (string, error) {
 		}
 	}
 	return "", errors.New("go.mod does not declare a go version")
-}
-
-func inspectAndCopyArchive(archivePath, outArchivePath, goos, goarch string, limits releaseverify.ArchiveLimits) (releaseverify.FileDigest, map[string]releaseverify.FileDigest, releaseverify.FileDigest, error) {
-	if limits.MaxCompressedBytes <= 0 {
-		limits.MaxCompressedBytes = releaseverify.MaxCompressedArchiveBytes
-	}
-	if limits.MaxDecompressedBytes <= 0 {
-		limits.MaxDecompressedBytes = releaseverify.MaxTotalDecompressedBytes
-	}
-	if limits.MaxEntryBytes <= 0 {
-		limits.MaxEntryBytes = releaseverify.MaxExtractedFileBytes
-	}
-
-	f, _, _, err := releaseverify.OpenBoundedRegularFile(archivePath, limits.MaxCompressedBytes, "compressed archive")
-	if err != nil {
-		return releaseverify.FileDigest{}, nil, releaseverify.FileDigest{}, err
-	}
-	defer f.Close()
-
-	hasher := sha256.New()
-	var dstWriter io.Writer = hasher
-	var tmpCopy *os.File
-	tmpCopyPath := ""
-	if outArchivePath != "" {
-		tmpCopy, err = os.CreateTemp(filepath.Dir(outArchivePath), ".assemble-*.tar.gz")
-		if err != nil {
-			return releaseverify.FileDigest{}, nil, releaseverify.FileDigest{}, err
-		}
-		tmpCopyPath = tmpCopy.Name()
-		defer func() {
-			if tmpCopy != nil {
-				_ = tmpCopy.Close()
-			}
-			if tmpCopyPath != "" {
-				_ = os.Remove(tmpCopyPath)
-			}
-		}()
-		dstWriter = io.MultiWriter(hasher, tmpCopy)
-	}
-
-	stream := io.TeeReader(f, dstWriter)
-	btg, err := releaseverify.OpenBoundedTarGz(stream, limits)
-	if err != nil {
-		return releaseverify.FileDigest{}, nil, releaseverify.FileDigest{}, err
-	}
-	defer btg.Close()
-
-	bins, skill, err := inspectArchiveTar(btg, goos, goarch)
-	if err != nil {
-		return releaseverify.FileDigest{}, nil, releaseverify.FileDigest{}, err
-	}
-
-	if tmpCopy != nil {
-		if err := tmpCopy.Chmod(0o644); err != nil {
-			return releaseverify.FileDigest{}, nil, releaseverify.FileDigest{}, err
-		}
-		if err := tmpCopy.Close(); err != nil {
-			return releaseverify.FileDigest{}, nil, releaseverify.FileDigest{}, err
-		}
-		tmpCopy = nil
-		if err := os.Rename(tmpCopyPath, outArchivePath); err != nil {
-			return releaseverify.FileDigest{}, nil, releaseverify.FileDigest{}, err
-		}
-		tmpCopyPath = ""
-	}
-
-	archiveDigest := releaseverify.FileDigest{
-		SHA256: hex.EncodeToString(hasher.Sum(nil)),
-		Size:   btg.CompressedBytesRead(),
-	}
-	return archiveDigest, bins, skill, nil
-}
-
-func inspectArchiveTar(btg *releaseverify.BoundedTarGz, goos, goarch string) (map[string]releaseverify.FileDigest, releaseverify.FileDigest, error) {
-	tr := btg.Tar
-	limits := btg.Limits
-	bins := map[string]releaseverify.FileDigest{}
-	seen := map[string]bool{}
-	var skill releaseverify.FileDigest
-	hasSkill := false
-	var totalBytes int64
-	entryCount := 0
-
-	for {
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return nil, releaseverify.FileDigest{}, err
-		}
-		entryCount++
-		if entryCount > 64 {
-			return nil, releaseverify.FileDigest{}, errors.New("unsafe archive exceeds maximum entry count")
-		}
-		if hdr.Typeflag == tar.TypeXGlobalHeader || hdr.Typeflag == tar.TypeXHeader {
-			continue
-		}
-		cleanName, err := releaseverify.ValidateArchiveEntryPath(hdr.Name, hdr.Typeflag == tar.TypeDir)
-		if err != nil {
-			return nil, releaseverify.FileDigest{}, err
-		}
-		if seen[cleanName] {
-			return nil, releaseverify.FileDigest{}, fmt.Errorf("duplicate tar entry %q", cleanName)
-		}
-		seen[cleanName] = true
-
-		switch hdr.Typeflag {
-		case tar.TypeDir:
-			if !releaseverify.AllowedArchiveDir(cleanName) {
-				return nil, releaseverify.FileDigest{}, fmt.Errorf("unexpected directory entry %q", cleanName)
-			}
-			continue
-		case tar.TypeReg:
-			if !releaseverify.AllowedArchiveFile(cleanName) {
-				return nil, releaseverify.FileDigest{}, fmt.Errorf("unexpected tar entry %q", cleanName)
-			}
-		default:
-			return nil, releaseverify.FileDigest{}, fmt.Errorf("unexpected non-regular tar entry %q (type %q)", cleanName, string(hdr.Typeflag))
-		}
-
-		if hdr.Size < 0 || hdr.Size > limits.MaxEntryBytes {
-			return nil, releaseverify.FileDigest{}, fmt.Errorf("tar entry %q size %d exceeds limit", cleanName, hdr.Size)
-		}
-		totalBytes += hdr.Size
-		if totalBytes > limits.MaxDecompressedBytes {
-			return nil, releaseverify.FileDigest{}, fmt.Errorf("archive decompressed size exceeds limit (%d bytes)", limits.MaxDecompressedBytes)
-		}
-
-		data, err := io.ReadAll(io.LimitReader(tr, limits.MaxEntryBytes+1))
-		if err != nil {
-			return nil, releaseverify.FileDigest{}, err
-		}
-		if int64(len(data)) > limits.MaxEntryBytes {
-			return nil, releaseverify.FileDigest{}, fmt.Errorf("tar entry %q exceeded read cap", cleanName)
-		}
-		switch {
-		case strings.HasPrefix(cleanName, "bin/"):
-			name := strings.TrimPrefix(cleanName, "bin/")
-			if !slices.Contains(releaseverify.AllReleaseBinaries, name) {
-				return nil, releaseverify.FileDigest{}, fmt.Errorf("unexpected binary entry %q", cleanName)
-			}
-			if err := releaseverify.VerifyExecutablePlatformBytes(data, goos, goarch); err != nil {
-				return nil, releaseverify.FileDigest{}, fmt.Errorf("mislabeled binary %s for %s/%s: %w", name, goos, goarch, err)
-			}
-			bins[name] = digestOf(data)
-		case cleanName == releaseverify.SkillArchivePath:
-			skill = digestOf(data)
-			hasSkill = true
-		case cleanName == "LICENSE" || cleanName == "README.md":
-		default:
-			return nil, releaseverify.FileDigest{}, fmt.Errorf("unexpected tar entry %q", cleanName)
-		}
-	}
-	if err := btg.VerifyEndOfStream(); err != nil {
-		return nil, releaseverify.FileDigest{}, err
-	}
-	if !hasSkill {
-		return nil, releaseverify.FileDigest{}, fmt.Errorf("archive missing %s", releaseverify.SkillArchivePath)
-	}
-	for _, bin := range releaseverify.AllReleaseBinaries {
-		if _, ok := bins[bin]; !ok {
-			return nil, releaseverify.FileDigest{}, fmt.Errorf("archive missing bin/%s", bin)
-		}
-	}
-	return bins, skill, nil
 }
 
 func digestOf(b []byte) releaseverify.FileDigest {
