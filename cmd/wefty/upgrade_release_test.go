@@ -80,8 +80,15 @@ func TestExplicitReleaseUpgradeFailClosedNoPrematureWritesNoSourceFallback(t *te
 			t.Fatal(err)
 		}
 		drainPath := filepath.Join(paths.config, upgradeDrainFile)
-		drainBytes := []byte(`{"version":1,"operation_id":"op-1"}`)
-		if err := os.WriteFile(drainPath, drainBytes, 0o600); err != nil {
+		validLegacyDrain := &upgradeDrainReceipt{
+			Home: f.home, Version: 1, NodeID: f.node.NodeID, Revision: 0,
+			Reason: "", PreviousReason: "", RestoreClaims: false,
+		}
+		if err := writeUpgradeDrain(paths.config, validLegacyDrain); err != nil {
+			t.Fatal(err)
+		}
+		drainBytes, err := os.ReadFile(drainPath)
+		if err != nil {
 			t.Fatal(err)
 		}
 		receiptBefore, err := os.ReadFile(filepath.Join(paths.config, setupManifestName))
@@ -142,13 +149,20 @@ func TestExplicitReleaseUpgradeFailClosedNoPrematureWritesNoSourceFallback(t *te
 				convPath, convBytes = seedCompletedPlainConversion(t, f.home, paths)
 			}
 			drainPath := filepath.Join(paths.config, upgradeDrainFile)
-			drainBytes := []byte(`{"version":1,"operation_id":"op-fleet"}`)
-			if err := os.WriteFile(drainPath, drainBytes, 0o600); err != nil {
+			validLegacyDrain := &upgradeDrainReceipt{
+				Home: f.home, Version: 1, NodeID: f.node.NodeID, Revision: 0,
+				Reason: "", PreviousReason: "", RestoreClaims: false,
+			}
+			if err := writeUpgradeDrain(paths.config, validLegacyDrain); err != nil {
+				t.Fatal(err)
+			}
+			drainBytes, err := os.ReadFile(drainPath)
+			if err != nil {
 				t.Fatal(err)
 			}
 
 			host := withUpgradeReleaseFlags(f.host, true, "v0.2.0", false)
-			_, err := runUpgrade(t.Context(), host, false, io.Discard)
+			_, err = runUpgrade(t.Context(), host, false, io.Discard)
 			if !errors.Is(err, releaseverify.ErrNoTrustedKeys) {
 				t.Fatalf("expected ErrNoTrustedKeys for fleet %s, got %v", role, err)
 			}
@@ -205,7 +219,7 @@ func fakeVerifiedStageCallback(t *testing.T, version string, seenReq *releasever
 			bins = releaseverify.RoleBinaries["join"]
 		}
 		for _, name := range bins {
-			script := "#!/bin/sh\nif [ \"$1\" = \"--profile-preflight\" ]; then\n  for a in \"$@\"; do\n    case \"$a\" in\n      --role=*) echo \"profile-readable ${a#--role=}\"; exit 0;;\n    esac\n  done\nfi\necho " + version + "\n"
+			script := "#!/bin/sh\nif [ \"$1\" = \"--profile-preflight\" ]; then\n  for a in \"$@\"; do\n    case \"$a\" in\n      --plain) echo \"profile-readable plain\"; exit 0;;\n      --role=*) echo \"profile-readable ${a#--role=}\"; exit 0;;\n    esac\n  done\nfi\necho " + version + "\n"
 			if err := os.WriteFile(filepath.Join(binDir, name), []byte(script), 0o755); err != nil {
 				return releaseverify.StagedRelease{}, err
 			}
@@ -401,8 +415,15 @@ func TestExplicitReleaseUpgradePreflightFailureLeavesStateUntouched(t *testing.T
 		t.Fatal(err)
 	}
 	drainPath := filepath.Join(paths.config, upgradeDrainFile)
-	drainBytes := []byte(`{"version":1,"operation_id":"op-preflight"}`)
-	if err := os.WriteFile(drainPath, drainBytes, 0o600); err != nil {
+	validLegacyDrain := &upgradeDrainReceipt{
+		Home: f.home, Version: 1, NodeID: f.node.NodeID, Revision: 0,
+		Reason: "", PreviousReason: "", RestoreClaims: false,
+	}
+	if err := writeUpgradeDrain(paths.config, validLegacyDrain); err != nil {
+		t.Fatal(err)
+	}
+	drainBytes, err := os.ReadFile(drainPath)
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -485,6 +506,51 @@ func TestRefusedRollbackPreservesAntiDowngradeFloor(t *testing.T) {
 }
 
 func TestPlainAndFleetSkillsAndPreflightCompleteBeforeMutations(t *testing.T) {
+	t.Run("plain_nonrolling_profile_preflight_failure_leaves_stale_and_drain_untouched", func(t *testing.T) {
+		f := newUpgradeFixture(t)
+		f.commit = "v0.2.0"
+		paths, _ := resolveSetupPaths(f.home)
+		staleDir := filepath.Join(paths.data, ".upgrade-stale")
+		if err := os.Mkdir(staleDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		drainPath := filepath.Join(paths.config, upgradeDrainFile)
+		if err := writeUpgradeDrain(paths.config, &upgradeDrainReceipt{Home: f.home, Version: 1, NodeID: f.node.NodeID}); err != nil {
+			t.Fatal(err)
+		}
+		drainBytes, err := os.ReadFile(drainPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Plain nonrolling (--rolling NOT set!) must run --profile-preflight --plain
+		// and fail BEFORE stale cleanup or drain recovery.
+		host := withUpgradeReleaseFlags(f.host, true, "v0.2.0", false)
+		baseStage := fakeVerifiedStageCallback(t, "v0.2.0", nil)
+		host.upgrade.stageRelease = func(ctx context.Context, req releaseverify.StageRequest) (releaseverify.StagedRelease, error) {
+			staged, err := baseStage(ctx, req)
+			if err != nil {
+				return staged, err
+			}
+			badBin := "#!/bin/sh\nif [ \"$1\" = \"--profile-preflight\" ]; then exit 2; fi\necho v0.2.0\n"
+			if err := os.WriteFile(filepath.Join(staged.BinariesDir, "wefty-agent"), []byte(badBin), 0o755); err != nil {
+				return staged, err
+			}
+			return staged, nil
+		}
+
+		if _, err := runUpgrade(t.Context(), host, false, io.Discard); err == nil {
+			t.Fatal("expected plain nonrolling profile preflight failure")
+		}
+		if _, err := os.Stat(staleDir); err != nil {
+			t.Fatalf("plain nonrolling deleted .upgrade-stale on profile preflight failure: %v", err)
+		}
+		gotDrain, err := os.ReadFile(drainPath)
+		if err != nil || !bytes.Equal(gotDrain, drainBytes) {
+			t.Fatalf("plain nonrolling mutated drain receipt on profile preflight failure: err=%v", err)
+		}
+	})
+
 	t.Run("plain_nonrolling_missing_skill_leaves_stale_and_drain_untouched", func(t *testing.T) {
 		f := newUpgradeFixture(t)
 		f.commit = "v0.2.0"
@@ -494,8 +560,11 @@ func TestPlainAndFleetSkillsAndPreflightCompleteBeforeMutations(t *testing.T) {
 			t.Fatal(err)
 		}
 		drainPath := filepath.Join(paths.config, upgradeDrainFile)
-		drainBytes := []byte(`{"version":1,"home":"` + f.home + `","node_id":"` + f.node.NodeID + `","intent_revision":0,"intent_reason":"wefty upgrade test"}`)
-		if err := os.WriteFile(drainPath, drainBytes, 0o600); err != nil {
+		if err := writeUpgradeDrain(paths.config, &upgradeDrainReceipt{Home: f.home, Version: 1, NodeID: f.node.NodeID}); err != nil {
+			t.Fatal(err)
+		}
+		drainBytes, err := os.ReadFile(drainPath)
+		if err != nil {
 			t.Fatal(err)
 		}
 
@@ -535,8 +604,11 @@ func TestPlainAndFleetSkillsAndPreflightCompleteBeforeMutations(t *testing.T) {
 			t.Fatal(err)
 		}
 		drainPath := filepath.Join(paths.config, upgradeDrainFile)
-		drainBytes := []byte(`{"version":1,"home":"` + f.home + `","node_id":"` + f.node.NodeID + `"}`)
-		if err := os.WriteFile(drainPath, drainBytes, 0o600); err != nil {
+		if err := writeUpgradeDrain(paths.config, &upgradeDrainReceipt{Home: f.home, Version: 1, NodeID: f.node.NodeID}); err != nil {
+			t.Fatal(err)
+		}
+		drainBytes, err := os.ReadFile(drainPath)
+		if err != nil {
 			t.Fatal(err)
 		}
 
@@ -563,8 +635,11 @@ func TestPlainAndFleetSkillsAndPreflightCompleteBeforeMutations(t *testing.T) {
 			t.Fatal(err)
 		}
 		drainPath := filepath.Join(paths.config, upgradeDrainFile)
-		drainBytes := []byte(`{"version":1,"home":"` + f.home + `","node_id":"` + f.node.NodeID + `"}`)
-		if err := os.WriteFile(drainPath, drainBytes, 0o600); err != nil {
+		if err := writeUpgradeDrain(paths.config, &upgradeDrainReceipt{Home: f.home, Version: 1, NodeID: f.node.NodeID}); err != nil {
+			t.Fatal(err)
+		}
+		drainBytes, err := os.ReadFile(drainPath)
+		if err != nil {
 			t.Fatal(err)
 		}
 
@@ -605,8 +680,11 @@ func TestPlainAndFleetSkillsAndPreflightCompleteBeforeMutations(t *testing.T) {
 		}
 		convPath, convBytes := seedCompletedPlainConversion(t, f.home, paths)
 		drainPath := filepath.Join(paths.config, upgradeDrainFile)
-		drainBytes := []byte(`{"version":1,"home":"` + f.home + `","node_id":"` + f.node.NodeID + `"}`)
-		if err := os.WriteFile(drainPath, drainBytes, 0o600); err != nil {
+		if err := writeUpgradeDrain(paths.config, &upgradeDrainReceipt{Home: f.home, Version: 1, NodeID: f.node.NodeID}); err != nil {
+			t.Fatal(err)
+		}
+		drainBytes, err := os.ReadFile(drainPath)
+		if err != nil {
 			t.Fatal(err)
 		}
 
@@ -889,6 +967,38 @@ func TestSignedPathFailsClosedOnCorruptReceiptAndPreservesLegacyAndSource(t *tes
 			},
 		},
 		{
+			name: "duplicate_exact_anti_downgrade_floor",
+			mutate: func(t *testing.T, p string) {
+				if err := os.WriteFile(p, []byte(`{"version":1,"anti_downgrade_floor":"v0.9.0","anti_downgrade_floor":"v0.1.0","files":{}}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "case_folded_conflicting_anti_downgrade_floor",
+			mutate: func(t *testing.T, p string) {
+				if err := os.WriteFile(p, []byte(`{"version":1,"anti_downgrade_floor":"v0.9.0","Anti_Downgrade_Floor":"v0.1.0","files":{}}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "duplicate_installed_version",
+			mutate: func(t *testing.T, p string) {
+				if err := os.WriteFile(p, []byte(`{"version":1,"installed_version":"v0.9.0","installed_version":"v0.1.0","files":{}}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "unknown_conflicting_field",
+			mutate: func(t *testing.T, p string) {
+				if err := os.WriteFile(p, []byte(`{"version":1,"floor_override":"v0.1.0","files":{}}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
 			name: "unreadable_permissions",
 			mutate: func(t *testing.T, p string) {
 				if err := os.Chmod(p, 0o000); err != nil {
@@ -971,6 +1081,159 @@ func TestSignedPathFailsClosedOnCorruptReceiptAndPreservesLegacyAndSource(t *tes
 		}
 		if rep.Version != f.commit {
 			t.Fatalf("source upgrade version = %q, want %q", rep.Version, f.commit)
+		}
+	})
+}
+
+func TestInterruptedSignedAttemptDurablyRetainsFloorBeforeActivationAndEnforcesOnRetry(t *testing.T) {
+	runInterruption := func(t *testing.T, name string, makeFixture func(t *testing.T) *upgradeFixture) {
+		t.Run(name, func(t *testing.T) {
+			f := makeFixture(t)
+			paths, _ := resolveSetupPaths(f.home)
+
+			// Seed installed v0.2.0 receipt (floor v0.2.0).
+			rec := readSetupReceipt(t, f.home)
+			rec.InstalledVersion = "v0.2.0"
+			rec.AntiDowngradeFloor = "v0.2.0"
+			rec.UpgradeSource = false
+			raw, err := json.MarshalIndent(rec, "", "  ")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(paths.config, setupManifestName), append(raw, '\n'), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			// 1. Start signed upgrade to v0.3.0; inspect upgrade-drain.json at writeDrain
+			// (BEFORE any live binary/plist/service write!) and verify signed_release=true
+			// and candidate_floor="v0.3.0" are durably written while setup-files.json still
+			// holds old v0.2.0 (no premature live receipt mutation).
+			var persistedDrain *upgradeDrainReceipt
+			f.commit = "v0.3.0"
+			host := withUpgradeReleaseFlags(f.host, true, "v0.3.0", false)
+			host.upgrade.stageRelease = fakeVerifiedStageCallback(t, "v0.3.0", nil)
+			host.upgrade.writeDrain = func(ctx context.Context, config string, r *upgradeDrainReceipt) error {
+				if err := writeUpgradeDrain(config, r); err != nil {
+					return err
+				}
+				copied := *r
+				persistedDrain = &copied
+				// Live install receipt must still hold old v0.2.0 before activation writes begin.
+				liveReceipt := readSetupReceipt(t, f.home)
+				if liveReceipt.InstalledVersion != "v0.2.0" || liveReceipt.AntiDowngradeFloor != "v0.2.0" {
+					t.Fatalf("live setup-files.json mutated prematurely before activation: %+v", liveReceipt)
+				}
+				// Simulate process interruption right after durable drain record write.
+				return errors.New("simulated process interruption after drain record write")
+			}
+			if _, err := runUpgrade(t.Context(), host, false, io.Discard); err == nil {
+				t.Fatal("expected simulated interruption error")
+			}
+			if persistedDrain == nil || !persistedDrain.SignedRelease || persistedDrain.CandidateFloor != "v0.3.0" {
+				t.Fatalf("drain recovery record must durably retain signed_release=true and candidate_floor=v0.3.0 before activation, got %+v", persistedDrain)
+			}
+			// Simulate process death leaving upgrade-drain.json on disk (in case cleanup removed it on writeDrain error).
+			if err := writeUpgradeDrain(paths.config, persistedDrain); err != nil {
+				t.Fatal(err)
+			}
+
+			// 2. Retry with older v0.2.0: must read upgrade-drain.json BEFORE evaluating candidate,
+			// raise effective AntiDowngradeFloor to v0.3.0, and fail closed with ErrDowngradeRefused
+			// while preserving upgrade-drain.json untouched.
+			var gotReq releaseverify.StageRequest
+			retryOld := withUpgradeReleaseFlags(f.host, true, "v0.2.0", false)
+			retryOld.upgrade.stageRelease = func(_ context.Context, req releaseverify.StageRequest) (releaseverify.StagedRelease, error) {
+				gotReq = req
+				return releaseverify.StagedRelease{}, releaseverify.ErrDowngradeRefused
+			}
+			_, err = runUpgrade(t.Context(), retryOld, false, io.Discard)
+			if !errors.Is(err, releaseverify.ErrDowngradeRefused) {
+				t.Fatalf("expected ErrDowngradeRefused on downgrade retry after interrupted v0.3.0, got %v", err)
+			}
+			if gotReq.AntiDowngradeFloor != "v0.3.0" {
+				t.Fatalf("retry must evaluate candidate against recovery floor v0.3.0 (not stale receipt v0.2.0), got %q", gotReq.AntiDowngradeFloor)
+			}
+			drainAfterRefusal, err := readUpgradeDrain(paths.config)
+			if err != nil || drainAfterRefusal.CandidateFloor != "v0.3.0" {
+				t.Fatalf("upgrade-drain.json must be preserved on downgrade refusal, got %+v err=%v", drainAfterRefusal, err)
+			}
+
+			// 3. Signed drain record missing candidate_floor or with duplicate JSON keys must fail closed BEFORE staging.
+			drainPath := filepath.Join(paths.config, upgradeDrainFile)
+			badDrains := []string{
+				`{"home":"` + f.home + `","version":1,"node_id":"` + f.node.NodeID + `","intent_revision":0,"signed_release":true}`,
+				`{"home":"` + f.home + `","version":1,"node_id":"` + f.node.NodeID + `","intent_revision":0,"signed_release":true,"candidate_floor":"v0.9.0","candidate_floor":"v0.1.0"}`,
+			}
+			for _, bad := range badDrains {
+				if err := os.WriteFile(drainPath, []byte(bad), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				stagedCalled := false
+				retryBad := withUpgradeReleaseFlags(f.host, true, "v0.3.0", false)
+				retryBad.upgrade.stageRelease = func(_ context.Context, _ releaseverify.StageRequest) (releaseverify.StagedRelease, error) {
+					stagedCalled = true
+					return releaseverify.StagedRelease{}, errors.New("should not stage")
+				}
+				if _, err := runUpgrade(t.Context(), retryBad, false, io.Discard); err == nil {
+					t.Fatalf("corrupt/missing-floor signed drain record %s must fail closed", bad)
+				}
+				if stagedCalled {
+					t.Fatalf("corrupt/missing-floor signed drain record %s must fail before staging", bad)
+				}
+			}
+
+			// 4. Restore valid interrupted v0.3.0 drain record and retry v0.3.0:
+			// succeeds after full verification, promotes v0.3.0 floor before deleting drain, and completes cleanly.
+			persistedDrain.RestoreClaims = false
+			if err := writeUpgradeDrain(paths.config, persistedDrain); err != nil {
+				t.Fatal(err)
+			}
+			retryGood := withUpgradeReleaseFlags(f.host, true, "v0.3.0", false)
+			retryGood.upgrade.stageRelease = fakeVerifiedStageCallback(t, "v0.3.0", nil)
+			rep, err := runUpgrade(t.Context(), retryGood, false, io.Discard)
+			if err != nil {
+				t.Fatalf("valid v0.3.0 retry after interruption failed: %v", err)
+			}
+			if !rep.InterruptedDrainRecovered || rep.Version != "v0.3.0" {
+				t.Fatalf("unexpected retry report: %+v", rep)
+			}
+			finalReceipt := readSetupReceipt(t, f.home)
+			if finalReceipt.InstalledVersion != "v0.3.0" || finalReceipt.AntiDowngradeFloor != "v0.3.0" || finalReceipt.UpgradeSource {
+				t.Fatalf("unexpected final receipt after interrupted retry: %+v", finalReceipt)
+			}
+		})
+	}
+
+	runInterruption(t, "plain_nonrolling", newUpgradeFixture)
+	runInterruption(t, "fleet_control_plane", func(t *testing.T) *upgradeFixture { return newFleetUpgradeFixture(t, serviceplan.ControlPlane) })
+	runInterruption(t, "fleet_join", func(t *testing.T) *upgradeFixture { return newFleetUpgradeFixture(t, serviceplan.Join) })
+
+	t.Run("rolling_interrupted_signed_attempt_fails_closed_before_staging", func(t *testing.T) {
+		f := newUpgradeFixture(t)
+		paths, _ := resolveSetupPaths(f.home)
+		interrupted := &upgradeRollingReceipt{
+			Version:        1,
+			OperationID:    "op-rolling-interrupted",
+			NodeID:         f.node.NodeID,
+			Phase:          "candidate_staging",
+			SignedRelease:  true,
+			CandidateFloor: "v0.3.0",
+			Candidate:      agentinstall.Generation{ID: "gen-1", Version: "v0.3.0"},
+		}
+		if err := writeUpgradeRolling(paths, interrupted, interrupted.Phase); err != nil {
+			t.Fatal(err)
+		}
+		stagedCalled := false
+		host := withUpgradeReleaseFlags(f.host, true, "v0.2.0", false)
+		host.upgrade.stageRelease = func(_ context.Context, _ releaseverify.StageRequest) (releaseverify.StagedRelease, error) {
+			stagedCalled = true
+			return releaseverify.StagedRelease{}, errors.New("should not stage")
+		}
+		if _, err := runUpgrade(t.Context(), host, false, io.Discard); err == nil {
+			t.Fatal("unresolved rolling receipt must fail closed on signed retry")
+		}
+		if stagedCalled {
+			t.Fatal("unresolved rolling receipt must fail closed before staging candidate")
 		}
 	})
 }

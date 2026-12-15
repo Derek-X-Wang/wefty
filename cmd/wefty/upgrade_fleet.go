@@ -287,9 +287,14 @@ func runFleetUpgrade(ctx context.Context, host setupHost, paths setupPaths, role
 	} else if selected != role {
 		return report, errors.New("upgrade installation role changed before lock")
 	}
+	var recoveryFloor string
 	wantRelease := host.upgrade != nil && host.upgrade.requestRelease
 	if wantRelease {
 		if _, _, err := readSignedUpgradeReceipt(paths); err != nil {
+			return report, fmt.Errorf("verified release upgrade failed; %s: %w", upgradeStackUnchanged, err)
+		}
+		recoveryFloor, err = readSignedUpgradeRecoveryFloor(paths)
+		if err != nil {
 			return report, fmt.Errorf("verified release upgrade failed; %s: %w", upgradeStackUnchanged, err)
 		}
 		if err := checkPlainConversionReadyForUpgrade(paths); err != nil {
@@ -366,15 +371,17 @@ func runFleetUpgrade(ctx context.Context, host setupHost, paths setupPaths, role
 	defer func() { resultErr = errors.Join(resultErr, os.RemoveAll(stage)) }()
 	prep, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
-	var commit, dest, skillsDir string
+	var commit, dest, skillsDir, effectiveFloor string
 	if op.requestRelease {
-		staged, err := stageReleaseUpgrade(prep, op, stage, string(role), manifest.InstalledVersion, manifest.AntiDowngradeFloor)
+		effectiveFloor = higherReleaseTag(manifest.AntiDowngradeFloor, recoveryFloor)
+		staged, err := stageReleaseUpgrade(prep, op, stage, string(role), manifest.InstalledVersion, effectiveFloor)
 		if err != nil {
 			return report, fmt.Errorf("verified release upgrade failed; %s: %w", upgradeStackUnchanged, err)
 		}
 		commit = staged.Verified.Manifest.Version
 		dest = staged.BinariesDir
 		skillsDir = staged.SkillsDir
+		op.signedCandidateFloor = higherReleaseTag(higherReleaseTag(effectiveFloor, manifest.InstalledVersion), commit)
 	} else {
 		source := filepath.Join(stage, "source")
 		dest = filepath.Join(stage, "binaries")
@@ -741,7 +748,7 @@ func runFleetUpgrade(ctx context.Context, host setupHost, paths setupPaths, role
 	}
 	manifest.InstalledVersion = commit
 	if op.requestRelease {
-		manifest.AntiDowngradeFloor = nextAntiDowngradeFloor(manifest.AntiDowngradeFloor, commit, op.allowDowngrade)
+		manifest.AntiDowngradeFloor = nextAntiDowngradeFloor(higherReleaseTag(manifest.AntiDowngradeFloor, effectiveFloor), commit, op.allowDowngrade)
 	} else {
 		manifest.UpgradeSource = true
 	}

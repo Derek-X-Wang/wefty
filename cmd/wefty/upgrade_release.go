@@ -58,8 +58,12 @@ func readSignedUpgradeReceipt(paths setupPaths) (installedVersion, antiDowngrade
 	if err != nil {
 		return "", "", fmt.Errorf("read setup receipt %s: %w", setupManifestName, err)
 	}
+	if err := rejectDuplicateJSONKeys(payload); err != nil {
+		return "", "", fmt.Errorf("setup receipt %s: %w", setupManifestName, err)
+	}
 	var manifest setupManifest
 	dec := json.NewDecoder(bytes.NewReader(payload))
+	dec.DisallowUnknownFields()
 	if err := dec.Decode(&manifest); err != nil {
 		return "", "", fmt.Errorf("parse setup receipt %s: %w", setupManifestName, err)
 	}
@@ -75,6 +79,127 @@ func readSignedUpgradeReceipt(paths setupPaths) (installedVersion, antiDowngrade
 		}
 	}
 	return manifest.InstalledVersion, manifest.AntiDowngradeFloor, nil
+}
+
+// rejectDuplicateJSONKeys walks the JSON token stream and rejects exact or
+// case-folded conflicting keys within any JSON object (exact-case inside
+// "files" maps so case-sensitive paths remain distinct).
+func rejectDuplicateJSONKeys(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := walkJSONNoDuplicateKeys(dec, false); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("JSON contains trailing data")
+	}
+	return nil
+}
+
+func walkJSONNoDuplicateKeys(dec *json.Decoder, exactCase bool) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := map[string]bool{}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return fmt.Errorf("expected JSON object key, got %T", keyTok)
+			}
+			norm := key
+			if !exactCase {
+				norm = strings.ToLower(key)
+			}
+			if seen[norm] {
+				return fmt.Errorf("duplicate or conflicting JSON field %q", key)
+			}
+			seen[norm] = true
+			childExact := exactCase || norm == "files"
+			if err := walkJSONNoDuplicateKeys(dec, childExact); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return err
+		}
+	case '[':
+		for dec.More() {
+			if err := walkJSONNoDuplicateKeys(dec, exactCase); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readSignedUpgradeRecoveryFloor inspects any existing upgrade-drain.json
+// recovery record before evaluating a signed candidate. A corrupt/unreadable
+// recovery record or a signed recovery record missing a valid candidate_floor
+// fails closed immediately; a valid signed recovery record contributes its
+// candidate_floor to the effective anti-downgrade floor. Old valid non-signed
+// drain receipts are retained and return empty floor.
+func readSignedUpgradeRecoveryFloor(paths setupPaths) (string, error) {
+	drain, err := readUpgradeDrain(paths.config)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("unresolved upgrade drain receipt: %w", err)
+	}
+	return drain.CandidateFloor, nil
+}
+
+// persistSignedAntiDowngradeFloor monotonically raises anti_downgrade_floor in
+// setup-files.json without altering installed files or UpgradeSource. Called
+// during interrupted signed-drain reconciliation before removing upgrade-drain.json.
+func persistSignedAntiDowngradeFloor(paths setupPaths, candidateFloor string) error {
+	if _, _, err := releaseverify.ParseReleaseTag(candidateFloor); err != nil {
+		return fmt.Errorf("invalid candidate floor %q: %w", candidateFloor, err)
+	}
+	root, err := os.OpenRoot(paths.home)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	rel := filepath.Join(paths.configRel, setupManifestName)
+	payload, err := root.ReadFile(rel)
+	if err != nil {
+		return err
+	}
+	if err := rejectDuplicateJSONKeys(payload); err != nil {
+		return fmt.Errorf("setup receipt %s: %w", setupManifestName, err)
+	}
+	var manifest setupManifest
+	if err := json.Unmarshal(payload, &manifest); err != nil {
+		return err
+	}
+	if manifest.Version != 1 {
+		return fmt.Errorf("unsupported setup receipt version %d", manifest.Version)
+	}
+	next := higherReleaseTag(higherReleaseTag(manifest.AntiDowngradeFloor, manifest.InstalledVersion), candidateFloor)
+	if next == manifest.AntiDowngradeFloor {
+		return nil
+	}
+	manifest.AntiDowngradeFloor = next
+	updated, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = convergeHomeFile(root, setupFile{folder: paths.configRel, name: setupManifestName, payload: append(updated, '\n'), mode: 0o600})
+	return err
 }
 
 // hasUpgradeDrainReceipt reports whether a durable interrupted-drain receipt

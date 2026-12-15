@@ -54,6 +54,7 @@ type upgradeRollingReceipt struct {
 	RebootAttempts       map[string]l1.Attempt            `json:"reboot_attempts,omitempty"`
 	DrainIntentSequenced bool                             `json:"drain_intent_sequenced,omitempty"`
 	SignedRelease        bool                             `json:"signed_release,omitempty"`
+	CandidateFloor       string                           `json:"candidate_floor,omitempty"`
 	RecoveryDrain        *upgradeDrainReceipt             `json:"recovery_drain,omitempty"`
 	RecoveryState        string                           `json:"recovery_state,omitempty"`
 	Protocol             uint32                           `json:"retirement_protocol"`
@@ -277,7 +278,7 @@ func prepareRollingUpgrade(ctx context.Context, host setupHost, op upgradeHost, 
 	if err != nil {
 		return nil, false, err
 	}
-	r := &rollingUpgrade{op: op, paths: paths, profile: profile, store: upgradeGenerationStore(host, paths, op), protocols: protocols, receipt: upgradeRollingReceipt{DrainIntentSequenced: true, SignedRelease: op.requestRelease, Version: 1, Protocol: decision.Protocol, OperationID: rand.Text(), NodeID: node.NodeID, SystemBootID: boot, Inventory: inventory, Preserved: slices.Clone(node.ActiveAttempts)}}
+	r := &rollingUpgrade{op: op, paths: paths, profile: profile, store: upgradeGenerationStore(host, paths, op), protocols: protocols, receipt: upgradeRollingReceipt{DrainIntentSequenced: true, SignedRelease: op.requestRelease, CandidateFloor: op.signedCandidateFloor, Version: 1, Protocol: decision.Protocol, OperationID: rand.Text(), NodeID: node.NodeID, SystemBootID: boot, Inventory: inventory, Preserved: slices.Clone(node.ActiveAttempts)}}
 	r.receipt.BinaryDigests = map[string]string{}
 	for _, name := range setupBinaries {
 		digest, err := executableDigest(filepath.Join(destination, name))

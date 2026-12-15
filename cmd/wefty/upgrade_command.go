@@ -76,21 +76,22 @@ type upgradeHost struct {
 	// main must contain. Empty means build the fetched main.
 	pin string
 	// Explicit opt-in signed release upgrade flags (inactive by default).
-	requestRelease   bool
-	releaseTag       string
-	allowDowngrade   bool
-	stageRelease     func(context.Context, releaseverify.StageRequest) (releaseverify.StagedRelease, error)
-	build            func(context.Context, string, string, string, string) error
-	command          func(context.Context, string, []string, string, ...string) ([]byte, error)
-	observe          func(context.Context, connprofile.Profile) (l1.Node, error)
-	setClaims        func(context.Context, connprofile.Profile, l1.NodeIntentRequest) (l1.Node, error)
-	readNode         func(context.Context, connprofile.Profile) (l1.Node, error)
-	readJob          func(context.Context, connprofile.Profile, string) (l1.Job, error)
-	restartService   func(context.Context, connprofile.Profile, string, string) (l1.Job, error)
-	recoverService   func(context.Context, connprofile.Profile, string, l1.ServiceRestartRequest) (l1.Job, error)
-	interruptAttempt func(context.Context, connprofile.Profile, string, l1.InterruptRestartableAttemptRequest) (l1.Job, error)
-	now              func() time.Time
-	wait             func(context.Context, time.Duration) error
+	requestRelease       bool
+	releaseTag           string
+	allowDowngrade       bool
+	signedCandidateFloor string
+	stageRelease         func(context.Context, releaseverify.StageRequest) (releaseverify.StagedRelease, error)
+	build                func(context.Context, string, string, string, string) error
+	command              func(context.Context, string, []string, string, ...string) ([]byte, error)
+	observe              func(context.Context, connprofile.Profile) (l1.Node, error)
+	setClaims            func(context.Context, connprofile.Profile, l1.NodeIntentRequest) (l1.Node, error)
+	readNode             func(context.Context, connprofile.Profile) (l1.Node, error)
+	readJob              func(context.Context, connprofile.Profile, string) (l1.Job, error)
+	restartService       func(context.Context, connprofile.Profile, string, string) (l1.Job, error)
+	recoverService       func(context.Context, connprofile.Profile, string, l1.ServiceRestartRequest) (l1.Job, error)
+	interruptAttempt     func(context.Context, connprofile.Profile, string, l1.InterruptRestartableAttemptRequest) (l1.Job, error)
+	now                  func() time.Time
+	wait                 func(context.Context, time.Duration) error
 }
 
 type upgradeDrainCounts struct {
@@ -656,6 +657,11 @@ func runUpgrade(ctx context.Context, host setupHost, yes bool, warnings io.Write
 		if err != nil {
 			return upgradeReport{}, fmt.Errorf("verified release upgrade failed; %s: %w", upgradeStackUnchanged, err)
 		}
+		recoveryFloor, err := readSignedUpgradeRecoveryFloor(paths)
+		if err != nil {
+			return upgradeReport{}, fmt.Errorf("verified release upgrade failed; %s: %w", upgradeStackUnchanged, err)
+		}
+		floor = higherReleaseTag(floor, recoveryFloor)
 	}
 	stage, err := os.MkdirTemp(paths.data, ".upgrade-")
 	if err != nil {
@@ -678,6 +684,7 @@ func runUpgrade(ctx context.Context, host setupHost, yes bool, warnings io.Write
 		destination = staged.BinariesDir
 		skillsDir = staged.SkillsDir
 		nextFloor = nextAntiDowngradeFloor(floor, commit, operations.allowDowngrade)
+		operations.signedCandidateFloor = higherReleaseTag(higherReleaseTag(floor, curVer), commit)
 	} else {
 		source := filepath.Join(stage, "source")
 		destination = filepath.Join(stage, "binaries")
@@ -704,14 +711,16 @@ func runUpgrade(ctx context.Context, host setupHost, yes bool, warnings io.Write
 			return upgradeReport{}, fmt.Errorf("upgrade version check failed for %s: expected %s, got %q (%v); %s", name, commit, strings.TrimSpace(string(output)), err, upgradeStackUnchanged)
 		}
 	}
-	if operations.requestRelease && operations.requestRolling {
-		// Validate rolling profile compatibility and protocol inspection read-only
-		// before any stale cleanup, drain recovery, or AlreadyAt return.
+	if operations.requestRelease {
+		// Validate plain profile readability on all staged binaries before any
+		// stale cleanup, drain recovery, or AlreadyAt return (both nonrolling and rolling).
 		if err := checkRollingProfiles(preparation, operations, paths, destination, loginPATH); err != nil {
-			return upgradeReport{}, err
+			return upgradeReport{}, fmt.Errorf("upgrade profile preflight failed; %s: %w", upgradeStackUnchanged, err)
 		}
-		if _, err := inspectUpgradeProtocols(preparation, operations, filepath.Join(destination, "wefty-agent"), loginPATH); err != nil {
-			return upgradeReport{}, err
+		if operations.requestRolling {
+			if _, err := inspectUpgradeProtocols(preparation, operations, filepath.Join(destination, "wefty-agent"), loginPATH); err != nil {
+				return upgradeReport{}, err
+			}
 		}
 	}
 	if !operations.requestRelease && upgradeAlreadyInstalled(paths, destination, commit) {
@@ -894,7 +903,7 @@ func runUpgrade(ctx context.Context, host setupHost, yes bool, warnings io.Write
 			if err != nil {
 				return err
 			}
-			receipt := upgradeRollingReceipt{DrainIntentSequenced: true, SignedRelease: operations.requestRelease, Version: 1, Protocol: 1, OperationID: rand.Text(), NodeID: profile.Identities.Node, SystemBootID: boot, Preserved: slices.Clone(report.RunningWork), BinaryDigests: map[string]string{}}
+			receipt := upgradeRollingReceipt{DrainIntentSequenced: true, SignedRelease: operations.requestRelease, CandidateFloor: operations.signedCandidateFloor, Version: 1, Protocol: 1, OperationID: rand.Text(), NodeID: profile.Identities.Node, SystemBootID: boot, Preserved: slices.Clone(report.RunningWork), BinaryDigests: map[string]string{}}
 			for _, name := range setupBinaries {
 				digest, err := executableDigest(filepath.Join(destination, name))
 				if err != nil {

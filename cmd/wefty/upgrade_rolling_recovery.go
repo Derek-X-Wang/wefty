@@ -277,7 +277,7 @@ func (r *rollingUpgrade) rollbackCandidate(ctx context.Context, drain *upgradeDr
 			}
 			written[filepath.Join(r.paths.binRel, name)] = digest
 		}
-		if err = refreshRollingPartialReceipt(r.paths, written, r.receipt.Candidate.Version, !r.receipt.SignedRelease); err != nil {
+		if err = refreshRollingPartialReceipt(r.paths, written, higherReleaseTag(r.receipt.CandidateFloor, r.receipt.Candidate.Version), !r.receipt.SignedRelease); err != nil {
 			return err
 		}
 	}
@@ -323,9 +323,11 @@ func (r *rollingUpgrade) refuseDestructiveRollback(ctx context.Context) error {
 	if err = r.persist(r.receipt.Phase); err != nil {
 		return err
 	}
-	if r.receipt.SignedRelease && r.receipt.Candidate.Version != "" {
-		if err = refreshRollingPartialReceipt(r.paths, nil, r.receipt.Candidate.Version, false); err != nil {
-			return err
+	if r.receipt.SignedRelease {
+		if floor := higherReleaseTag(r.receipt.CandidateFloor, r.receipt.Candidate.Version); floor != "" {
+			if err = refreshRollingPartialReceipt(r.paths, nil, floor, false); err != nil {
+				return err
+			}
 		}
 	}
 	return &destructiveRollingRollbackError{apiResponseError: apiResponseError{APIError: contract.APIError{Code: contract.ErrorConflict, Message: fmt.Sprintf("destructive rolling rollback refused: new primary accepted %d active Attempts; compatible replacement and complete work accounting are unverified; all generations, live databases and receipts retained. When the primary control adapter answers, run wefty upgrade --rolling to a fixed build; otherwise follow the manual repair in docs/contracts/plain-node-upgrade.md", len(accepted)), Details: map[string]any{"reason": "destructive_rollback", "operation_id": r.receipt.OperationID, "candidate_generation_id": r.receipt.Candidate.ID, "accepted_attempts": accepted, "forward_command": "wefty upgrade --rolling", "manual_repair": "docs/contracts/plain-node-upgrade.md#manual-repair-after-destructive-rollback-refusal"}}}}

@@ -241,7 +241,7 @@ func (r *rollingUpgrade) recordPartialBinaries() error {
 		}
 		written[filepath.Join(r.paths.binRel, name)] = digest
 	}
-	return refreshRollingPartialReceipt(r.paths, written, r.receipt.Candidate.Version, !r.receipt.SignedRelease)
+	return refreshRollingPartialReceipt(r.paths, written, higherReleaseTag(r.receipt.CandidateFloor, r.receipt.Candidate.Version), !r.receipt.SignedRelease)
 }
 
 // Removal is bound to the bytes verified before the original unload. A missing
