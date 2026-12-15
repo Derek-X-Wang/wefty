@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -32,21 +34,65 @@ func stageReleaseUpgrade(ctx context.Context, op upgradeHost, stageRoot, role, c
 	return releaseverify.DefaultClient().DownloadAndStage(ctx, req)
 }
 
-func readSetupReceiptMeta(paths setupPaths) (installedVersion, antiDowngradeFloor string) {
-	path := filepath.Join(paths.config, setupManifestName)
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
-		return "", ""
-	}
-	payload, err := os.ReadFile(path)
+// readSignedUpgradeReceipt reads and validates setup-files.json fail-closed for
+// explicit signed release upgrades. Missing, unreadable, symlinked, oversized,
+// malformed, or non-v1 receipts fail closed; valid legacy v1 receipts that omit
+// installed_version or anti_downgrade_floor are preserved and return empty strings.
+func readSignedUpgradeReceipt(paths setupPaths) (installedVersion, antiDowngradeFloor string, err error) {
+	root, err := os.OpenRoot(paths.config)
 	if err != nil {
-		return "", ""
+		return "", "", fmt.Errorf("open upgrade config directory: %w", err)
+	}
+	defer root.Close()
+	info, err := root.Lstat(setupManifestName)
+	if err != nil {
+		return "", "", fmt.Errorf("read setup receipt %s: %w", setupManifestName, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", "", fmt.Errorf("setup receipt %s must be a regular file", setupManifestName)
+	}
+	if info.Size() > 1<<20 {
+		return "", "", fmt.Errorf("setup receipt %s exceeds maximum size", setupManifestName)
+	}
+	payload, err := root.ReadFile(setupManifestName)
+	if err != nil {
+		return "", "", fmt.Errorf("read setup receipt %s: %w", setupManifestName, err)
 	}
 	var manifest setupManifest
-	if json.Unmarshal(payload, &manifest) != nil || manifest.Version != 1 {
-		return "", ""
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	if err := dec.Decode(&manifest); err != nil {
+		return "", "", fmt.Errorf("parse setup receipt %s: %w", setupManifestName, err)
 	}
-	return manifest.InstalledVersion, manifest.AntiDowngradeFloor
+	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return "", "", fmt.Errorf("setup receipt %s contains trailing data", setupManifestName)
+	}
+	if manifest.Version != 1 {
+		return "", "", fmt.Errorf("unsupported setup receipt version %d (want 1)", manifest.Version)
+	}
+	if manifest.AntiDowngradeFloor != "" {
+		if _, _, err := releaseverify.ParseReleaseTag(manifest.AntiDowngradeFloor); err != nil {
+			return "", "", fmt.Errorf("invalid anti_downgrade_floor %q in setup receipt: %w", manifest.AntiDowngradeFloor, err)
+		}
+	}
+	return manifest.InstalledVersion, manifest.AntiDowngradeFloor, nil
+}
+
+// hasUpgradeDrainReceipt reports whether a durable interrupted-drain receipt
+// currently exists in paths.config (failing closed on unexpected stat errors).
+func hasUpgradeDrainReceipt(paths setupPaths) (bool, error) {
+	root, err := os.OpenRoot(paths.config)
+	if err != nil {
+		return false, fmt.Errorf("open upgrade config directory: %w", err)
+	}
+	defer root.Close()
+	_, err = root.Lstat(upgradeDrainFile)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("inspect interrupted upgrade drain receipt: %w", err)
+	}
+	return true, nil
 }
 
 // higherReleaseTag returns the higher valid SemVer release tag of a and b,
@@ -131,4 +177,34 @@ func verifyUpgradeDataDir(dataDir string) error {
 		return fmt.Errorf("upgrade source path %s must be a real folder", dataDir)
 	}
 	return nil
+}
+
+// validateStagedReleaseSkills opens skillsDir confined via os.OpenRoot, verifies
+// wefty/SKILL.md is an existing non-empty regular file, and loads all skill files
+// via setupSkillFilesFrom before any existing-state mutation or AlreadyAt return.
+func validateStagedReleaseSkills(paths setupPaths, skillsDir string) ([]setupFile, *os.Root, error) {
+	root, err := os.OpenRoot(skillsDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("upgrade skill source: %w", err)
+	}
+	skillRel := filepath.FromSlash("wefty/SKILL.md")
+	info, err := root.Lstat(skillRel)
+	if err != nil {
+		_ = root.Close()
+		return nil, nil, fmt.Errorf("staged skill %s missing or unreadable: %w", skillRel, err)
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 {
+		_ = root.Close()
+		return nil, nil, fmt.Errorf("staged skill %s must be a non-empty regular file", skillRel)
+	}
+	skills, err := setupSkillFilesFrom(paths, root.FS())
+	if err != nil {
+		_ = root.Close()
+		return nil, nil, err
+	}
+	if len(paths.skillTargets) > 0 && len(skills) == 0 {
+		_ = root.Close()
+		return nil, nil, errors.New("staged skill directory produced no installable skill files")
+	}
+	return skills, root, nil
 }

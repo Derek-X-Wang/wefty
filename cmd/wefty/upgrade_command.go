@@ -647,9 +647,14 @@ func runUpgrade(ctx context.Context, host setupHost, yes bool, warnings io.Write
 			return upgradeReport{}, err
 		}
 	}
+	var curVer, floor string
 	if operations.requestRelease {
 		if err := verifyUpgradeDataDir(paths.data); err != nil {
 			return upgradeReport{}, err
+		}
+		curVer, floor, err = readSignedUpgradeReceipt(paths)
+		if err != nil {
+			return upgradeReport{}, fmt.Errorf("verified release upgrade failed; %s: %w", upgradeStackUnchanged, err)
 		}
 	}
 	stage, err := os.MkdirTemp(paths.data, ".upgrade-")
@@ -665,7 +670,6 @@ func runUpgrade(ctx context.Context, host setupHost, yes bool, warnings io.Write
 	defer cancelPreparation()
 	var commit, destination, skillsDir, nextFloor string
 	if operations.requestRelease {
-		curVer, floor := readSetupReceiptMeta(paths)
 		staged, err := stageReleaseUpgrade(preparation, operations, stage, "legacy-plain", curVer, floor)
 		if err != nil {
 			return upgradeReport{}, fmt.Errorf("verified release upgrade failed; %s: %w", upgradeStackUnchanged, err)
@@ -700,7 +704,17 @@ func runUpgrade(ctx context.Context, host setupHost, yes bool, warnings io.Write
 			return upgradeReport{}, fmt.Errorf("upgrade version check failed for %s: expected %s, got %q (%v); %s", name, commit, strings.TrimSpace(string(output)), err, upgradeStackUnchanged)
 		}
 	}
-	if upgradeAlreadyInstalled(paths, destination, commit) {
+	if operations.requestRelease && operations.requestRolling {
+		// Validate rolling profile compatibility and protocol inspection read-only
+		// before any stale cleanup, drain recovery, or AlreadyAt return.
+		if err := checkRollingProfiles(preparation, operations, paths, destination, loginPATH); err != nil {
+			return upgradeReport{}, err
+		}
+		if _, err := inspectUpgradeProtocols(preparation, operations, filepath.Join(destination, "wefty-agent"), loginPATH); err != nil {
+			return upgradeReport{}, err
+		}
+	}
+	if !operations.requestRelease && upgradeAlreadyInstalled(paths, destination, commit) {
 		_, err := fmt.Fprintln(warnings, "already at "+commit)
 		return upgradeReport{Version: commit, AlreadyAt: true}, err
 	}
@@ -715,14 +729,36 @@ func runUpgrade(ctx context.Context, host setupHost, yes bool, warnings io.Write
 			return upgradeReport{}, fmt.Errorf("upgrade state preflight failed for %s; %s: %w", name, upgradeStackUnchanged, err)
 		}
 	}
-	skillRoot, err := os.OpenRoot(skillsDir)
-	if err != nil {
-		return upgradeReport{}, fmt.Errorf("upgrade skill source: %w", err)
-	}
-	defer skillRoot.Close()
+	var skillRoot *os.Root
 	if operations.requestRelease {
-		// All signature, archive, version, and state-preflight checks succeeded;
-		// only now perform pre-activation stale scratch cleanup and drain recovery.
+		_, skillRoot, err = validateStagedReleaseSkills(paths, skillsDir)
+		if err != nil {
+			return upgradeReport{}, fmt.Errorf("upgrade skill validation failed; %s: %w", upgradeStackUnchanged, err)
+		}
+		defer skillRoot.Close()
+	} else {
+		skillRoot, err = os.OpenRoot(skillsDir)
+		if err != nil {
+			return upgradeReport{}, fmt.Errorf("upgrade skill source: %w", err)
+		}
+		defer skillRoot.Close()
+	}
+	if operations.requestRelease {
+		if upgradeAlreadyInstalled(paths, destination, commit) {
+			hasDrain, drainErr := hasUpgradeDrainReceipt(paths)
+			if drainErr != nil {
+				return upgradeReport{}, drainErr
+			}
+			if hasDrain && forwardFrom == "" {
+				if recovered, err = recoverUpgradeDrain(ctx, operations, paths, profile, warnings); err != nil {
+					return upgradeReport{}, err
+				}
+			}
+			_, err := fmt.Fprintln(warnings, "already at "+commit)
+			return upgradeReport{Version: commit, AlreadyAt: true}, err
+		}
+		// All signature, archive, version, profile/state preflight, and skill
+		// checks succeeded; only now perform stale scratch cleanup and drain recovery.
 		if err := cleanStaleUpgradeDirs(paths.data, filepath.Base(stage)); err != nil {
 			return result, err
 		}
@@ -858,7 +894,7 @@ func runUpgrade(ctx context.Context, host setupHost, yes bool, warnings io.Write
 			if err != nil {
 				return err
 			}
-			receipt := upgradeRollingReceipt{DrainIntentSequenced: true, Version: 1, Protocol: 1, OperationID: rand.Text(), NodeID: profile.Identities.Node, SystemBootID: boot, Preserved: slices.Clone(report.RunningWork), BinaryDigests: map[string]string{}}
+			receipt := upgradeRollingReceipt{DrainIntentSequenced: true, SignedRelease: operations.requestRelease, Version: 1, Protocol: 1, OperationID: rand.Text(), NodeID: profile.Identities.Node, SystemBootID: boot, Preserved: slices.Clone(report.RunningWork), BinaryDigests: map[string]string{}}
 			for _, name := range setupBinaries {
 				digest, err := executableDigest(filepath.Join(destination, name))
 				if err != nil {
@@ -1033,7 +1069,7 @@ func runUpgrade(ctx context.Context, host setupHost, yes bool, warnings io.Write
 	}
 	recovery, cancelRecovery := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(setupNodeAgentExitTimeout+90)*time.Second)
 	defer cancelRecovery()
-	recoveryErr := recoverUpgrade(recovery, host, paths, live, before, saved, nodeStageBegan, written)
+	recoveryErr := recoverUpgrade(recovery, host, paths, live, before, saved, nodeStageBegan, written, commit)
 	return report, fmt.Errorf("upgrade activation failed: %w; %v", err, recoveryErr)
 }
 
@@ -1388,7 +1424,7 @@ func saveUpgradeInstall(paths setupPaths, skillSource fs.FS) ([]setupFile, error
 	return saved, nil
 }
 
-func recoverUpgrade(ctx context.Context, host setupHost, paths setupPaths, live, before []string, saved []setupFile, nodeStageBegan bool, written map[string]string) error {
+func recoverUpgrade(ctx context.Context, host setupHost, paths setupPaths, live, before []string, saved []setupFile, nodeStageBegan bool, written map[string]string, candidateVersion string) error {
 	manager := launchagent.Manager{Run: host.launchctl, UID: host.uid, UnloadBound: time.Duration(setupNodeAgentExitTimeout+15) * time.Second}
 	// Quiesce database writers. Preserve the old node agent unless replacement began.
 	var stopErrors []error
@@ -1403,12 +1439,12 @@ func recoverUpgrade(ctx context.Context, host setupHost, paths setupPaths, live,
 	}
 	usedSource := host.upgrade == nil || !host.upgrade.requestRelease
 	if len(stopErrors) != 0 {
-		return fmt.Errorf("could not stop the stack; rollback refused: %w; receipt refresh: %v; run the newly installed ~/.local/bin/wefty setup to bring the new version up", errors.Join(stopErrors...), refreshPartialUpgradeReceipt(paths, written, usedSource))
+		return fmt.Errorf("could not stop the stack; rollback refused: %w; receipt refresh: %v; run the newly installed ~/.local/bin/wefty setup to bring the new version up", errors.Join(stopErrors...), refreshPartialUpgradeReceipt(paths, written, candidateVersion, usedSource))
 	}
 	for index, path := range live {
 		after, err := upgradestate.Fingerprint(ctx, path)
 		if err != nil || after != before[index] {
-			receiptErr := refreshPartialUpgradeReceipt(paths, written, usedSource)
+			receiptErr := refreshPartialUpgradeReceipt(paths, written, candidateVersion, usedSource)
 			return fmt.Errorf("L1 and the run ledger stopped; live database format changed or could not be read; old binaries were not restored; databases were not restored (fingerprint error: %v; receipt: %v); run the newly installed ~/.local/bin/wefty setup to bring the new version up", err, receiptErr)
 		}
 	}
@@ -1445,7 +1481,7 @@ func recoverUpgrade(ctx context.Context, host setupHost, paths setupPaths, live,
 	return errors.New("schema fingerprints unchanged; old installation files restored and services reloaded; live databases preserved")
 }
 
-func refreshPartialUpgradeReceipt(paths setupPaths, written map[string]string, usedSource bool) error {
+func refreshPartialUpgradeReceipt(paths setupPaths, written map[string]string, candidateVersion string, usedSource bool) error {
 	root, err := os.OpenRoot(paths.home)
 	if err != nil {
 		return err
@@ -1459,7 +1495,10 @@ func refreshPartialUpgradeReceipt(paths setupPaths, written map[string]string, u
 	if err := json.Unmarshal(payload, &manifest); err != nil {
 		return err
 	}
-	manifest.AntiDowngradeFloor = higherReleaseTag(manifest.AntiDowngradeFloor, manifest.InstalledVersion)
+	manifest.AntiDowngradeFloor = higherReleaseTag(
+		higherReleaseTag(manifest.AntiDowngradeFloor, manifest.InstalledVersion),
+		candidateVersion,
+	)
 	manifest.InstalledVersion = ""
 	if usedSource {
 		manifest.UpgradeSource = true
