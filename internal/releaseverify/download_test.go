@@ -959,6 +959,21 @@ func TestOverflowSafeSemVerRejectedBeforePolicyAndAdvisories(t *testing.T) {
 	if _, err := CompareReleaseTags("v0.0.0-test.99999999999999999999999", "v0.2.0", true); !errors.Is(err, ErrVersionOutOfRange) {
 		t.Fatalf("overflowing numeric -test tag: want ErrVersionOutOfRange, got %v", err)
 	}
+	if _, err := CompareReleaseTags("v0.0.0-test.123456789012", "v0.2.0", true); !errors.Is(err, ErrVersionOutOfRange) {
+		t.Fatalf("12-digit all-numeric -test tag without alpha prefix: want ErrVersionOutOfRange, got %v", err)
+	}
+	// Explicitly alphanumeric hash-prefixed test tags (as built by release-validate.yml)
+	// stay valid even when the 12-char git SHA prefix is all digits, while production
+	// ParseReleaseTag continues to reject all -test.* tags.
+	for _, alphaTestTag := range []string{"v0.0.0-test.g123456789012", "v0.0.0-test.g999999999999"} {
+		cmp, err := CompareReleaseTags(alphaTestTag, "v0.2.0", true)
+		if err != nil || cmp >= 0 {
+			t.Fatalf("CompareReleaseTags(%q, v0.2.0, allowTest=true) = (%d, %v), want (<0, nil)", alphaTestTag, cmp, err)
+		}
+		if _, _, err := ParseReleaseTag(alphaTestTag); !errors.Is(err, ErrManifestInvalid) {
+			t.Fatalf("production ParseReleaseTag(%q) must still reject test tag, got %v", alphaTestTag, err)
+		}
+	}
 
 	// Online staging and advisory checks must reject out-of-range CurrentVersion / AntiDowngradeFloor / latest tag.
 	fx := newSignedReleaseFixture(t, "v0.2.0", "linux", "amd64", nil, nil)
