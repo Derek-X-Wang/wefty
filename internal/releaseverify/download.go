@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -52,36 +53,81 @@ var (
 //
 // Client never executes downloaded binaries and never falls back to unsigned
 // downloads or source builds after a verification failure.
+//
+// Production transport/TLS verification and redirect guarantees are constructed
+// and retained internally by Client; external callers cannot inject an arbitrary
+// http.Client or http.RoundTripper to weaken TLS or redirect enforcement.
 type Client struct {
 	Repo            string
 	APIBaseURL      string
 	DownloadBaseURL string
 	Keys            []TrustedKey
-	HTTPClient      *http.Client
+	HTTPTimeout     time.Duration
 	Now             func() time.Time
 	GOOS            string
 	GOARCH          string
+	ArchiveLimits   ArchiveLimits
 
-	// Test-only hooks (never exposed as production CLI flags).
-	AllowTestOnly     bool
-	AllowLoopbackHTTP bool
-	ArchiveLimits     ArchiveLimits
-	CodesignRunner    func(ctx context.Context, name string, args ...string) ([]byte, error)
+	// Retained validated production transport (constructed once with TLS >= 1.2
+	// and full certificate verification; never mutated or bypassed in production).
+	transportOnce sync.Once
+	prodTransport *http.Transport
+
+	// Package-private test hooks for isolated loopback unit tests only.
+	allowTestOnly     bool
+	allowLoopbackHTTP bool
+	testTransport     http.RoundTripper
+	codesignRunner    func(ctx context.Context, name string, args ...string) ([]byte, error)
 }
 
-// DefaultClient returns the fail-closed production release verifier client.
+func newProductionTransport() *http.Transport {
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: false,
+		},
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+}
+
+// DefaultClient returns the fail-closed production release verifier client with
+// its validated production TLS transport constructed and retained up front.
 // With intentionally empty TrustedKeys, production verification fails closed
 // with ErrNoTrustedKeys.
 func DefaultClient() *Client {
-	return &Client{
+	c := &Client{
 		Repo:            DefaultRepo,
 		APIBaseURL:      DefaultAPIBaseURL,
 		DownloadBaseURL: DefaultDownloadBaseURL,
 		Keys:            slices.Clone(TrustedKeys),
+		HTTPTimeout:     defaultHTTPTimeout,
 		Now:             time.Now,
 		GOOS:            runtime.GOOS,
 		GOARCH:          runtime.GOARCH,
 	}
+	c.initProductionTransport()
+	return c
+}
+
+func (c *Client) initProductionTransport() {
+	c.transportOnce.Do(func() {
+		c.prodTransport = newProductionTransport()
+	})
+}
+
+func (c *Client) effectiveTransport() http.RoundTripper {
+	if c.testTransport != nil {
+		return c.testTransport
+	}
+	c.initProductionTransport()
+	return c.prodTransport
 }
 
 // VerifiedManifest bundles a cryptographically verified manifest with its
@@ -115,9 +161,12 @@ type StageRequest struct {
 	// Role selects which executables to stage: "control-plane" (or "legacy-plain")
 	// stages all 4 binaries + skill; "join" stages ONLY wefty + wefty-agent + skill.
 	Role string
-	// StageDir must be a fresh (non-existent) destination path. On success,
-	// StageDir contains bin/<role-binaries> (0755) and skills/wefty/SKILL.md (0644).
-	// On any failure or if StageDir already exists, StageDir is left untouched.
+	// StageDir must be a fresh (non-existent) subdirectory path whose parent
+	// directory ALREADY exists as a directory (DownloadAndStage never creates
+	// missing parent directories). On success, StageDir is published via
+	// race-safe no-replace directory promotion and contains bin/<role-binaries>
+	// (0755) and skills/wefty/SKILL.md (0644). On any failure or if StageDir
+	// already exists (including an empty directory), StageDir is left untouched.
 	StageDir string
 }
 
@@ -233,7 +282,7 @@ func (c *Client) ValidateURL(rawURL string, apiEndpoint bool) error {
 	if parsed.User != nil {
 		return fmt.Errorf("%w: URL %q must not contain embedded userinfo", ErrURLNotAllowed, rawURL)
 	}
-	if c.AllowLoopbackHTTP && parsed.Scheme == "http" && isLoopbackHost(host) {
+	if c.allowLoopbackHTTP && parsed.Scheme == "http" && isLoopbackHost(host) {
 		return nil
 	}
 	if parsed.Scheme != "https" {
@@ -258,31 +307,14 @@ func isLoopbackHost(host string) bool {
 }
 
 func (c *Client) httpClient(apiEndpoint bool) *http.Client {
-	var baseTransport http.RoundTripper
-	timeout := defaultHTTPTimeout
-	if c.HTTPClient != nil {
-		baseTransport = c.HTTPClient.Transport
-		if c.HTTPClient.Timeout > 0 {
-			timeout = c.HTTPClient.Timeout
-		}
-	}
-	if baseTransport == nil {
-		baseTransport = &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
-			TLSClientConfig: &tls.Config{
-				MinVersion: tls.VersionTLS12,
-			},
-			DialContext: (&net.Dialer{
-				Timeout:   10 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 15 * time.Second,
-		}
+	timeout := c.HTTPTimeout
+	if timeout <= 0 {
+		timeout = defaultHTTPTimeout
 	}
 	return &http.Client{
-		Transport: baseTransport,
+		Transport: c.effectiveTransport(),
 		Timeout:   timeout,
+		Jar:       nil, // Never persist or propagate cookies across requests or redirects.
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= maxRedirects {
 				return fmt.Errorf("%w: too many redirects (%d)", ErrRedirectBlocked, len(via))
@@ -290,6 +322,10 @@ func (c *Client) httpClient(apiEndpoint bool) *http.Client {
 			if err := c.ValidateURL(req.URL.String(), apiEndpoint); err != nil {
 				return fmt.Errorf("%w: %v", ErrRedirectBlocked, err)
 			}
+			// Never propagate credentials or cookies across redirect hops.
+			req.Header.Del("Authorization")
+			req.Header.Del("Cookie")
+			req.Header.Del("Proxy-Authorization")
 			return nil
 		},
 	}
@@ -348,14 +384,14 @@ func (c *Client) ResolveLatestStableTag(ctx context.Context) (string, error) {
 	if rel.Draft {
 		return "", fmt.Errorf("%w: latest release metadata returned a draft release", ErrManifestInvalid)
 	}
-	if rel.Prerelease && !c.AllowTestOnly {
+	if rel.Prerelease && !c.allowTestOnly {
 		return "", fmt.Errorf("%w: latest release %q is marked prerelease", ErrManifestInvalid, rel.TagName)
 	}
-	_, channel, err := parseReleaseTag(rel.TagName, c.AllowTestOnly)
+	_, channel, err := parseReleaseTag(rel.TagName, c.allowTestOnly)
 	if err != nil {
 		return "", err
 	}
-	if channel != "stable" && !c.AllowTestOnly {
+	if channel != "stable" && !c.allowTestOnly {
 		return "", fmt.Errorf("%w: latest release %q is not a stable SemVer tag", ErrManifestInvalid, rel.TagName)
 	}
 	return rel.TagName, nil
@@ -385,9 +421,9 @@ func (c *Client) FetchAndVerifyManifest(ctx context.Context, opts ManifestFetchO
 			return VerifiedManifest{}, err
 		}
 		tag = resolved
-		requireStable = !c.AllowTestOnly
+		requireStable = !c.allowTestOnly
 	} else {
-		if _, _, err := parseReleaseTag(tag, c.AllowTestOnly); err != nil {
+		if _, _, err := parseReleaseTag(tag, c.allowTestOnly); err != nil {
 			return VerifiedManifest{}, err
 		}
 	}
@@ -418,7 +454,7 @@ func (c *Client) FetchAndVerifyManifest(ctx context.Context, opts ManifestFetchO
 		ExpectedTag:        tag,
 		DownloadBaseURL:    c.effectiveDownloadBase(),
 		RequireStable:      requireStable,
-		AllowTestOnly:      c.AllowTestOnly,
+		AllowTestOnly:      c.allowTestOnly,
 		CurrentVersion:     opts.CurrentVersion,
 		AntiDowngradeFloor: opts.AntiDowngradeFloor,
 		AllowDowngrade:     opts.AllowDowngrade,
@@ -461,6 +497,16 @@ func (c *Client) CheckForUpdate(ctx context.Context, req UpdateCheckRequest) Upd
 			CheckedAt:      checkedAt,
 		}
 	}
+	if req.CurrentVersion != "" {
+		if _, _, err := parseReleaseTag(req.CurrentVersion, c.allowTestOnly); errors.Is(err, ErrVersionOutOfRange) {
+			return UpdateCheckResult{
+				State:          UpdateStateUnverified,
+				CurrentVersion: req.CurrentVersion,
+				Reason:         err.Error(),
+				CheckedAt:      checkedAt,
+			}
+		}
+	}
 	verified, err := c.FetchAndVerifyManifest(ctx, ManifestFetchOptions{
 		AllowDowngrade: true, // advisory check classifies ahead_of_latest explicitly
 	})
@@ -484,8 +530,13 @@ func (c *Client) CheckForUpdate(ctx context.Context, req UpdateCheckRequest) Upd
 		res.State = UpdateStateNonReleaseBuild
 		return res
 	}
-	cmp, err := CompareReleaseTags(req.CurrentVersion, verified.Manifest.Version, c.AllowTestOnly)
+	cmp, err := CompareReleaseTags(req.CurrentVersion, verified.Manifest.Version, c.allowTestOnly)
 	if err != nil {
+		if errors.Is(err, ErrVersionOutOfRange) {
+			res.State = UpdateStateUnverified
+			res.Reason = err.Error()
+			return res
+		}
 		res.State = UpdateStateNonReleaseBuild
 		return res
 	}
@@ -533,13 +584,21 @@ func (c *Client) DownloadAndStage(ctx context.Context, req StageRequest) (Staged
 	if stageDest == "." || stageDest == string(filepath.Separator) {
 		return StagedRelease{}, fmt.Errorf("%w: staging destination %q must be a fresh subdirectory path", ErrManifestInvalid, req.StageDir)
 	}
+	parentDir := filepath.Dir(stageDest)
+	parentInfo, err := os.Stat(parentDir)
+	if err != nil {
+		return StagedRelease{}, fmt.Errorf("staging parent directory %s: %w", parentDir, err)
+	}
+	if !parentInfo.IsDir() {
+		return StagedRelease{}, fmt.Errorf("%w: staging parent %s is not a directory", ErrManifestInvalid, parentDir)
+	}
 	if _, err := os.Lstat(stageDest); err == nil {
 		return StagedRelease{}, fmt.Errorf("%w: %s", ErrStageExists, stageDest)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return StagedRelease{}, err
 	}
 
-	// Verify signed manifest FIRST before creating any staging directory or downloading tarball.
+	// Verify signed manifest FIRST before creating any scratch directory or downloading tarball.
 	verified, err := c.FetchAndVerifyManifest(ctx, ManifestFetchOptions{
 		Tag:                req.Tag,
 		CurrentVersion:     req.CurrentVersion,
@@ -550,10 +609,6 @@ func (c *Client) DownloadAndStage(ctx context.Context, req StageRequest) (Staged
 		return StagedRelease{}, err
 	}
 
-	parentDir := filepath.Dir(stageDest)
-	if err := os.MkdirAll(parentDir, 0o700); err != nil {
-		return StagedRelease{}, err
-	}
 	workRoot, err := os.MkdirTemp(parentDir, ".wefty-stage-*")
 	if err != nil {
 		return StagedRelease{}, err
@@ -579,11 +634,9 @@ func (c *Client) DownloadAndStage(ctx context.Context, req StageRequest) (Staged
 		return StagedRelease{}, err
 	}
 
-	// Atomically publish the verified staged output set via one same-filesystem rename.
-	if err := os.Rename(stageOut, stageDest); err != nil {
-		if _, statErr := os.Lstat(stageDest); statErr == nil {
-			return StagedRelease{}, fmt.Errorf("%w: %s (%v)", ErrStageExists, stageDest, err)
-		}
+	// Atomically publish the verified staged output set via race-safe no-replace
+	// promotion (refuses replacing even an existing empty directory).
+	if err := renameDirNoReplace(stageOut, stageDest); err != nil {
 		return StagedRelease{}, err
 	}
 
@@ -732,7 +785,7 @@ func (c *Client) extractAndVerifyConfined(ctx context.Context, archivePath strin
 }
 
 func (c *Client) verifyMacCodesign(ctx context.Context, binPath, expectedTeamID string) error {
-	run := c.CodesignRunner
+	run := c.codesignRunner
 	if run == nil {
 		run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			cmd := exec.CommandContext(ctx, name, args...)

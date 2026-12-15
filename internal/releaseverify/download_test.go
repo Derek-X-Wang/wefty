@@ -4,15 +4,18 @@ import (
 	"archive/tar"
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -142,7 +145,7 @@ func (fx *signedReleaseFixture) client(goos, goarch string) *Client {
 		Keys:              []TrustedKey{fx.key},
 		GOOS:              goos,
 		GOARCH:            goarch,
-		AllowLoopbackHTTP: true,
+		allowLoopbackHTTP: true,
 	}
 }
 
@@ -465,7 +468,7 @@ func TestDownloadAndStageNegativeControlsAndStatePreservation(t *testing.T) {
 		})
 
 		cWrong := fx.client("darwin", "arm64")
-		cWrong.CodesignRunner = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		cWrong.codesignRunner = func(_ context.Context, _ string, args ...string) ([]byte, error) {
 			if args[0] == "--verify" {
 				return nil, nil
 			}
@@ -478,7 +481,7 @@ func TestDownloadAndStageNegativeControlsAndStatePreservation(t *testing.T) {
 		}
 
 		cGood := fx.client("darwin", "arm64")
-		cGood.CodesignRunner = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		cGood.codesignRunner = func(_ context.Context, _ string, args ...string) ([]byte, error) {
 			if args[0] == "--verify" {
 				return nil, nil
 			}
@@ -548,7 +551,7 @@ func TestCheckForUpdateAdvisoryStatesAndNoTarballDownloads(t *testing.T) {
 	// Offline / unreachable server -> unverified (never up_to_date).
 	cOffline := fx.client("linux", "amd64")
 	cOffline.APIBaseURL = "http://127.0.0.1:1"
-	cOffline.HTTPClient = &http.Client{Timeout: 500 * time.Millisecond}
+	cOffline.HTTPTimeout = 500 * time.Millisecond
 	off := cOffline.CheckForUpdate(t.Context(), UpdateCheckRequest{CurrentVersion: "v0.2.0"})
 	if off.State != UpdateStateUnverified || off.Reason == "" {
 		t.Fatalf("expected unverified when offline, got %+v", off)
@@ -672,4 +675,318 @@ func TestDownloadAndStageEdgeControlsAndConcurrency(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("missing_parent_fails_without_creating_parent_dirs", func(t *testing.T) {
+		fx := newSignedReleaseFixture(t, "v0.2.0", "linux", "amd64", nil, nil)
+		c := fx.client("linux", "amd64")
+		missingRoot := filepath.Join(t.TempDir(), "does-not-exist")
+		stageDir := filepath.Join(missingRoot, "nested", "stage")
+		_, err := c.DownloadAndStage(t.Context(), StageRequest{
+			Tag:      "v0.2.0",
+			Role:     "join",
+			StageDir: stageDir,
+		})
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected os.ErrNotExist for missing parent, got %v", err)
+		}
+		if _, statErr := os.Lstat(missingRoot); !os.IsNotExist(statErr) {
+			t.Fatalf("missing parent root must never be created, stat err=%v", statErr)
+		}
+		if fx.archiveHits.Load() != 0 {
+			t.Fatalf("missing parent must fail before archive download, got %d downloads", fx.archiveHits.Load())
+		}
+	})
+
+	t.Run("existing_empty_dest_and_race_no_replace_preserve_inode", func(t *testing.T) {
+		parent := t.TempDir()
+		emptyDest := filepath.Join(parent, "empty-dest")
+		if err := os.Mkdir(emptyDest, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		beforeInfo, err := os.Lstat(emptyDest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		beforeIno := beforeInfo.Sys().(*syscall.Stat_t).Ino
+
+		// Direct kernel-level no-replace check: even bypassing pre-Lstat, promoting
+		// over an existing EMPTY directory must fail with ErrStageExists and keep
+		// the exact existing empty directory inode untouched.
+		srcDir := filepath.Join(parent, "src-dir")
+		if err := os.Mkdir(srcDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(srcDir, "marker"), []byte("new"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := renameDirNoReplace(srcDir, emptyDest); !errors.Is(err, ErrStageExists) {
+			t.Fatalf("renameDirNoReplace over empty dir: want ErrStageExists, got %v", err)
+		}
+		afterInfo, err := os.Lstat(emptyDest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if afterIno := afterInfo.Sys().(*syscall.Stat_t).Ino; afterIno != beforeIno {
+			t.Fatalf("empty destination inode changed from %d to %d (was replaced!)", beforeIno, afterIno)
+		}
+		entries, err := os.ReadDir(emptyDest)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("empty destination should remain empty, got entries=%v err=%v", entries, err)
+		}
+		_ = os.RemoveAll(srcDir)
+
+		// Full DownloadAndStage against existing empty destination.
+		fx := newSignedReleaseFixture(t, "v0.2.0", "linux", "amd64", nil, nil)
+		c := fx.client("linux", "amd64")
+		_, err = c.DownloadAndStage(t.Context(), StageRequest{
+			Tag:      "v0.2.0",
+			Role:     "join",
+			StageDir: emptyDest,
+		})
+		if !errors.Is(err, ErrStageExists) {
+			t.Fatalf("DownloadAndStage over empty dir: want ErrStageExists, got %v", err)
+		}
+		afterInfo2, err := os.Lstat(emptyDest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if afterInfo2.Sys().(*syscall.Stat_t).Ino != beforeIno {
+			t.Fatalf("empty destination inode changed on DownloadAndStage refusal")
+		}
+		parentEntries, err := os.ReadDir(parent)
+		if err != nil || len(parentEntries) != 1 || parentEntries[0].Name() != "empty-dest" {
+			t.Fatalf("expected no leftover scratch in parent, got %v (err=%v)", parentEntries, err)
+		}
+	})
+
+	t.Run("concurrent_empty_dir_creator_never_overwritten", func(t *testing.T) {
+		fx := newSignedReleaseFixture(t, "v0.2.0", "linux", "amd64", nil, nil)
+		c := fx.client("linux", "amd64")
+		parent := t.TempDir()
+		stageDir := filepath.Join(parent, "race-empty")
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		var stageErr, mkdirErr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, stageErr = c.DownloadAndStage(t.Context(), StageRequest{
+				Tag:      "v0.2.0",
+				Role:     "join",
+				StageDir: stageDir,
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			mkdirErr = os.Mkdir(stageDir, 0o700)
+		}()
+		close(start)
+		wg.Wait()
+
+		switch {
+		case stageErr == nil && errors.Is(mkdirErr, os.ErrExist):
+			// Stager won cleanly; verify published contents.
+			if _, err := os.Stat(filepath.Join(stageDir, "bin", "wefty")); err != nil {
+				t.Fatalf("winner stage dir missing bin/wefty: %v", err)
+			}
+		case errors.Is(stageErr, ErrStageExists) && mkdirErr == nil:
+			// Empty-dir creator won; verify stager did NOT replace it with binaries.
+			entries, err := os.ReadDir(stageDir)
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("empty dir winner was overwritten! entries=%v err=%v", entries, err)
+			}
+		default:
+			t.Fatalf("unexpected race outcome: stageErr=%v mkdirErr=%v", stageErr, mkdirErr)
+		}
+		// Verify zero leftover scratch dirs in parent.
+		parentEntries, err := os.ReadDir(parent)
+		if err != nil || len(parentEntries) != 1 || parentEntries[0].Name() != "race-empty" {
+			t.Fatalf("leftover scratch in parent after race: %v (err=%v)", parentEntries, err)
+		}
+	})
+}
+
+func TestOnlineAndAdvisoryRejectWholeInvalidManifestWithSiblingBadTarget(t *testing.T) {
+	fx := newSignedReleaseFixture(t, "v0.2.0", "linux", "amd64", nil, func(m *Manifest) {
+		// Valid linux/amd64 target already exists; add an INVALID darwin/arm64 sibling target
+		// (apple_notarized: true with missing apple_team_id + mismatched archive URL).
+		badTarget := m.Targets["linux/amd64"]
+		badTarget.Archive = ArchiveName("v0.2.0", "darwin", "arm64")
+		badTarget.URL = "https://evil.example.com/wefty.tar.gz"
+		badTarget.AppleNotarized = true
+		badTarget.AppleTeamID = ""
+		m.Targets["darwin/arm64"] = badTarget
+	})
+	c := fx.client("linux", "amd64")
+
+	// Online fetch/stage on linux/amd64 must reject the entire invalid manifest.
+	if _, err := c.FetchAndVerifyManifest(t.Context(), ManifestFetchOptions{Tag: "v0.2.0"}); !errors.Is(err, ErrManifestInvalid) {
+		t.Fatalf("FetchAndVerifyManifest must reject invalid sibling target, got %v", err)
+	}
+	stageDir := filepath.Join(t.TempDir(), "should-not-exist")
+	if _, err := c.DownloadAndStage(t.Context(), StageRequest{
+		Tag:      "v0.2.0",
+		Role:     "join",
+		StageDir: stageDir,
+	}); !errors.Is(err, ErrManifestInvalid) {
+		t.Fatalf("DownloadAndStage must reject invalid sibling target, got %v", err)
+	}
+	if _, statErr := os.Lstat(stageDir); !os.IsNotExist(statErr) {
+		t.Fatalf("stageDir must not be created on invalid manifest, statErr=%v", statErr)
+	}
+
+	// Advisory update check must return UpdateStateUnverified (NEVER up_to_date).
+	chk := c.CheckForUpdate(t.Context(), UpdateCheckRequest{CurrentVersion: "v0.2.0"})
+	if chk.State != UpdateStateUnverified || chk.Reason == "" {
+		t.Fatalf("CheckForUpdate on invalid sibling target must return unverified (not up_to_date), got %+v", chk)
+	}
+	if fx.archiveHits.Load() != 0 {
+		t.Fatalf("must not download any tarball when manifest validation fails, got %d", fx.archiveHits.Load())
+	}
+}
+
+func TestProductionTransportTLSGuaranteesAndNoSecretCookiePropagation(t *testing.T) {
+	// 1. Verify Client exposes no exported HTTPClient or Transport override.
+	clientType := reflect.TypeOf(Client{})
+	for _, forbidden := range []string{"HTTPClient", "Transport", "AllowLoopbackHTTP", "AllowTestOnly", "CodesignRunner"} {
+		if _, exists := clientType.FieldByName(forbidden); exists {
+			t.Fatalf("Client must not export %s (would allow bypassing production guarantees)", forbidden)
+		}
+	}
+
+	// 2. Verify DefaultClient constructs and retains validated TLS >= 1.2 transport + no cookie jar.
+	dc := DefaultClient()
+	tr, ok := dc.effectiveTransport().(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("DefaultClient must retain *http.Transport, got %T", dc.effectiveTransport())
+	}
+	if tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion != tls.VersionTLS12 || tr.TLSClientConfig.InsecureSkipVerify {
+		t.Fatalf("production transport TLS config weakened: %+v", tr.TLSClientConfig)
+	}
+	if dc.effectiveTransport() != tr {
+		t.Fatalf("DefaultClient must retain the same production transport instance")
+	}
+	hc := dc.httpClient(false)
+	if hc.Jar != nil {
+		t.Fatalf("production http.Client must have nil Jar (no cookie storage)")
+	}
+	if hc.CheckRedirect == nil {
+		t.Fatalf("production http.Client must retain CheckRedirect policy")
+	}
+
+	// 3. Verify production transport actively rejects untrusted self-signed TLS certs.
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer tlsSrv.Close()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tlsSrv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := tr.RoundTrip(req); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("production transport must reject untrusted self-signed TLS certificate")
+	}
+
+	// 4. Verify zero cookie/credential propagation across redirects and subsequent requests.
+	var observedHeaders []http.Header
+	var mu sync.Mutex
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		observedHeaders = append(observedHeaders, r.Header.Clone())
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/hop1":
+			http.SetCookie(w, &http.Cookie{Name: "session", Value: "secret-cookie"})
+			http.Redirect(w, r, srv.URL+"/hop2", http.StatusFound)
+		case "/hop2":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := &Client{allowLoopbackHTTP: true}
+	data, err := c.fetchBounded(t.Context(), srv.URL+"/hop1", false, "application/octet-stream", 1024, "test", ErrDownloadFailed)
+	if err != nil || string(data) != "ok" {
+		t.Fatalf("expected redirected fetch to succeed, data=%q err=%v", string(data), err)
+	}
+	// Make a second request to prove Set-Cookie was not persisted across requests either.
+	if _, err := c.fetchBounded(t.Context(), srv.URL+"/hop2", false, "application/octet-stream", 1024, "test", ErrDownloadFailed); err != nil {
+		t.Fatalf("second fetch failed: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(observedHeaders) != 3 {
+		t.Fatalf("expected 3 HTTP requests (hop1, hop2, second hop2), got %d", len(observedHeaders))
+	}
+	for i, h := range observedHeaders {
+		for _, secretHdr := range []string{"Cookie", "Authorization", "Proxy-Authorization"} {
+			if got := h.Get(secretHdr); got != "" {
+				t.Fatalf("request %d leaked sensitive header %s=%q", i, secretHdr, got)
+			}
+		}
+	}
+}
+
+func TestOverflowSafeSemVerRejectedBeforePolicyAndAdvisories(t *testing.T) {
+	// MaxInt32 boundary succeeds cleanly.
+	if v, ch, err := ParseReleaseTag("v2147483647.2147483647.2147483647"); err != nil || ch != "stable" || v.Major != MaxSemVerComponent {
+		t.Fatalf("expected MaxSemVerComponent boundary to parse, got v=%+v ch=%q err=%v", v, ch, err)
+	}
+	// Overflowing components (> MaxInt32 / > MaxInt64) must fail with ErrManifestInvalid + ErrVersionOutOfRange.
+	for _, bad := range []string{
+		"v2147483648.0.0",
+		"v0.2147483648.0",
+		"v0.0.2147483648",
+		"v99999999999999999999999999.0.0",
+		"v1.0.0-rc.99999999999999999999999",
+	} {
+		_, _, err := ParseReleaseTag(bad)
+		if !errors.Is(err, ErrManifestInvalid) || !errors.Is(err, ErrVersionOutOfRange) {
+			t.Fatalf("ParseReleaseTag(%q): want ErrManifestInvalid+ErrVersionOutOfRange, got %v", bad, err)
+		}
+		if _, err := CompareReleaseTags(bad, "v0.2.0", false); !errors.Is(err, ErrVersionOutOfRange) {
+			t.Fatalf("CompareReleaseTags(%q, v0.2.0): want ErrVersionOutOfRange, got %v", bad, err)
+		}
+	}
+	if _, err := CompareReleaseTags("v0.0.0-test.99999999999999999999999", "v0.2.0", true); !errors.Is(err, ErrVersionOutOfRange) {
+		t.Fatalf("overflowing numeric -test tag: want ErrVersionOutOfRange, got %v", err)
+	}
+
+	// Online staging and advisory checks must reject out-of-range CurrentVersion / AntiDowngradeFloor / latest tag.
+	fx := newSignedReleaseFixture(t, "v0.2.0", "linux", "amd64", nil, nil)
+	c := fx.client("linux", "amd64")
+
+	// Out-of-range CurrentVersion must NOT silently skip anti-downgrade.
+	stageDir := filepath.Join(t.TempDir(), "overflow-cur")
+	if _, err := c.DownloadAndStage(t.Context(), StageRequest{
+		Tag:            "v0.2.0",
+		CurrentVersion: "v99999999999999999999999999.0.0",
+		Role:           "join",
+		StageDir:       stageDir,
+	}); !errors.Is(err, ErrVersionOutOfRange) {
+		t.Fatalf("DownloadAndStage with out-of-range CurrentVersion: want ErrVersionOutOfRange, got %v", err)
+	}
+
+	// Out-of-range CurrentVersion in CheckForUpdate must return UpdateStateUnverified (never non_release_build/up_to_date).
+	chk := c.CheckForUpdate(t.Context(), UpdateCheckRequest{CurrentVersion: "v99999999999999999999999999.0.0"})
+	if chk.State != UpdateStateUnverified || chk.Reason == "" {
+		t.Fatalf("CheckForUpdate with out-of-range CurrentVersion must return unverified, got %+v", chk)
+	}
+
+	// Out-of-range latest release tag from API must return UpdateStateUnverified.
+	fx.mu.Lock()
+	fx.latestPayload = []byte(`{"tag_name":"v99999999999999999999999999.0.0","draft":false,"prerelease":false}`)
+	fx.mu.Unlock()
+	chk2 := c.CheckForUpdate(t.Context(), UpdateCheckRequest{CurrentVersion: "v0.2.0"})
+	if chk2.State != UpdateStateUnverified || chk2.Reason == "" {
+		t.Fatalf("CheckForUpdate with out-of-range latest tag must return unverified, got %+v", chk2)
+	}
 }

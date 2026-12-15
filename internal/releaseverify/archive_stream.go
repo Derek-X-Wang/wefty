@@ -61,6 +61,7 @@ var (
 	ErrRedirectBlocked           = errors.New("release redirect blocked")
 	ErrDownloadFailed            = errors.New("release download failed")
 	ErrDowngradeRefused          = errors.New("release downgrade refused")
+	ErrVersionOutOfRange         = errors.New("release version component out of supported range")
 	ErrStageExists               = errors.New("release staging destination already exists")
 	ErrCodesignInvalid           = errors.New("macOS codesign verification failed")
 )
