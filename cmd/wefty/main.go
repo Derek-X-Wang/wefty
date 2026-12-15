@@ -22,7 +22,10 @@ import (
 	"github.com/Derek-X-Wang/wefty/runner/ocicontrol"
 )
 
-var version = "dev"
+var (
+	version = "dev"
+	commit  = ""
+)
 
 type execSignalResetKey struct{}
 

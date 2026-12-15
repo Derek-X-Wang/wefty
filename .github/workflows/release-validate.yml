@@ -1,0 +1,175 @@
+name: release-validate
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-validate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release-unit-and-contracts:
+    name: release-unit-and-contracts
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Run release packager, offline verifier, and workflow contract tests
+        run: |
+          go tool actionlint
+          go test -race -count=1 ./internal/releaseverify/... ./internal/releasepkg/... ./scripts/release-tool/...
+          go test -count=1 ./scripts -run '^(TestReleaseWorkflow|TestWorkflowActionPinsAgree|TestGoVersionPinsMoveWithGoMod)'
+
+  release-matrix-build:
+    name: release-matrix-build / ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            runner: ubuntu-24.04
+            targets: linux/amd64
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
+            targets: linux/arm64
+          - name: darwin-arm64-amd64
+            runner: macos-15
+            targets: darwin/arm64 darwin/amd64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Run two independent real builds per target and compare SHA-256 hashes
+        env:
+          TARGET_LIST: ${{ matrix.targets }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          short_sha="$(printf '%s' "$COMMIT_SHA" | cut -c1-12)"
+          tag="v0.0.0-test.${short_sha}"
+          out_dir1="${RUNNER_TEMP}/release-archives"
+          out_dir2="${RUNNER_TEMP}/release-archives-repro"
+          cache1="${RUNNER_TEMP}/gocache-1"
+          cache2="${RUNNER_TEMP}/gocache-2"
+          mkdir -p "$out_dir1" "$out_dir2" "$cache1" "$cache2"
+          host_os="$(go env GOOS)"
+          host_arch="$(go env GOARCH)"
+          for target in $TARGET_LIST; do
+            target_os="${target%/*}"
+            target_arch="${target#*/}"
+            archive="wefty_${tag}_${target_os}_${target_arch}.tar.gz"
+            GOCACHE="$cache1" go run ./scripts/release-tool build-target \
+              --repo-root . \
+              --tag "$tag" \
+              --commit "$COMMIT_SHA" \
+              --goos "$target_os" \
+              --goarch "$target_arch" \
+              --allow-test-tag \
+              --check-native-version \
+              --out-dir "$out_dir1"
+            GOCACHE="$cache2" go run ./scripts/release-tool build-target \
+              --repo-root . \
+              --tag "$tag" \
+              --commit "$COMMIT_SHA" \
+              --goos "$target_os" \
+              --goarch "$target_arch" \
+              --allow-test-tag \
+              --out-dir "$out_dir2"
+            if command -v sha256sum >/dev/null 2>&1; then
+              h1="$(sha256sum "${out_dir1}/${archive}" | awk '{print $1}')"
+              h2="$(sha256sum "${out_dir2}/${archive}" | awk '{print $1}')"
+            else
+              h1="$(shasum -a 256 "${out_dir1}/${archive}" | awk '{print $1}')"
+              h2="$(shasum -a 256 "${out_dir2}/${archive}" | awk '{print $1}')"
+            fi
+            cmp -s "${out_dir1}/${archive}" "${out_dir2}/${archive}"
+            if [ "$h1" != "$h2" ]; then
+              echo "reproducibility mismatch for ${target}: build1=${h1} build2=${h2}" >&2
+              exit 1
+            fi
+            if [ "$target_os" = "$host_os" ] && [ "$target_arch" = "$host_arch" ]; then
+              echo "reproducible native-checked ${target}: sha256=${h1}"
+            else
+              echo "reproducible cross-built (offline-verified, not executed on runner) ${target}: sha256=${h1}"
+            fi
+          done
+      - name: Upload synthetic target archives for offline matrix verification
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: synthetic-release-${{ matrix.name }}
+          path: ${{ runner.temp }}/release-archives/*.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  release-matrix-assemble-verify:
+    name: release-matrix-assemble-verify
+    needs: [release-matrix-build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Download all 4 synthetic platform archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: synthetic-release-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/all-archives
+      - name: Assemble 4-target test-signed manifest and verify completely offline
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          short_sha="$(printf '%s' "$COMMIT_SHA" | cut -c1-12)"
+          tag="v0.0.0-test.${short_sha}"
+          out_dir="${RUNNER_TEMP}/assembled"
+          ssh-keygen -q -t ed25519 -N "" -f "${RUNNER_TEMP}/ephemeral_test_key"
+          go run ./scripts/release-tool assemble \
+            --repo-root . \
+            --tag "$tag" \
+            --commit "$COMMIT_SHA" \
+            --archives-dir "${RUNNER_TEMP}/all-archives" \
+            --out-dir "$out_dir" \
+            --key-id "wefty-ci-ephemeral" \
+            --private-key-file "${RUNNER_TEMP}/ephemeral_test_key" \
+            --test-only \
+            --require-full-matrix
+          go run ./scripts/release-tool verify \
+            --dir "$out_dir" \
+            --tag "$tag" \
+            --public-key-file "${RUNNER_TEMP}/ephemeral_test_key.pub" \
+            --key-id "wefty-ci-ephemeral" \
+            --allow-test-only \
+            --require-full-matrix \
+            --verify-negative-controls
+          (cd "$out_dir" && sha256sum -c SHA256SUMS)
+          allowed_signers="${RUNNER_TEMP}/test-allowed-signers"
+          printf '%s namespaces="wefty-release-manifest-v1" %s\n' \
+            "wefty-ci-ephemeral" \
+            "$(cat "${RUNNER_TEMP}/ephemeral_test_key.pub")" > "$allowed_signers"
+          chmod 600 "$allowed_signers"
+          ssh-keygen -Y verify \
+            -f "$allowed_signers" \
+            -I "wefty-ci-ephemeral" \
+            -n "wefty-release-manifest-v1" \
+            -s "$out_dir/wefty-release-manifest.json.sig" < "$out_dir/wefty-release-manifest.json"
