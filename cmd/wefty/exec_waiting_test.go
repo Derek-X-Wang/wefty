@@ -17,6 +17,8 @@ import (
 	"github.com/Derek-X-Wang/wefty/l3"
 )
 
+const wantQueuedWaitHint = "wefty: waiting notices only repeat when the reason changes. Keep the original run; don't resubmit just because it is quiet.\n"
+
 func TestExecQueuedLoadReason(t *testing.T) {
 	previous := followWaitingNoticeAfter
 	followWaitingNoticeAfter = 0
@@ -67,6 +69,9 @@ func TestExecQueuedLoadReason(t *testing.T) {
 					reason = fmt.Sprintf("this machine is busy (load %.2f, limit %.2f), so it starts when the load drops", tc.load, tc.limit)
 				}
 				want := "wefty: run waiting is queued; " + reason + "\n"
+				if !jsonOutput {
+					want += wantQueuedWaitHint
+				}
 				if stderr.String() != want {
 					t.Errorf("stderr=%q want=%q", stderr.String(), want)
 				}
@@ -97,25 +102,30 @@ func TestExecWaitingReasonChangesAreThrottled(t *testing.T) {
 	waiting := execWaitingAnnouncer{nodeID: "local"}
 	var out bytes.Buffer
 	start := time.Date(2026, 10, 16, 0, 0, 0, 0, time.UTC)
-	record := contract.RunRecord{RunID: "waiting", Status: contract.RunQueued}
+	record := contract.RunRecord{RunID: "waiting", Status: contract.RunDispatching}
 	for _, step := range []struct {
 		seconds      int
 		load         float64
 		lines, reads int
+		hints        int
 	}{
-		{0, 19, 1, 1},
-		{30, 17, 1, 1}, // No early repeat even though the reason changed.
-		{60, 17, 2, 2},
-		{120, 17, 2, 3}, // A minute passing alone never repeats a line.
-		{180, 19, 3, 4},
-		{240, 21, 3, 5}, // A changed load is still the same busy reason.
-		{300, 17, 4, 6},
+		{0, 19, 1, 1, 0},   // Dispatching is not queued.
+		{30, 17, 1, 1, 0},  // No early repeat even though the reason changed.
+		{60, 19, 1, 2, 0},  // Queued, but the same reason suppresses the notice.
+		{120, 17, 3, 3, 1}, // First emitted queued notice includes the hint.
+		{180, 17, 3, 4, 1}, // A minute passing alone never repeats a line.
+		{240, 19, 4, 5, 1},
+		{300, 21, 4, 6, 1}, // A changed load is still the same busy reason.
+		{360, 17, 5, 7, 1},
 	} {
+		if step.seconds >= 60 {
+			record.Status = contract.RunQueued
+		}
 		load = step.load
 		if err := waiting.announce(t.Context(), clients, io.Discard, &out, record, false, start.Add(time.Duration(step.seconds)*time.Second)); err != nil {
 			t.Fatal(err)
 		}
-		if strings.Count(out.String(), "\n") != step.lines || reads != step.reads {
+		if strings.Count(out.String(), "\n") != step.lines || reads != step.reads || strings.Count(out.String(), wantQueuedWaitHint) != step.hints {
 			t.Fatalf("at %ds lines=%d reads=%d output=%s", step.seconds, strings.Count(out.String(), "\n"), reads, &out)
 		}
 	}
@@ -317,8 +327,12 @@ func TestExecWaitingProvenReasonsAndGuards(t *testing.T) {
 			if err := human.announce(t.Context(), clients, &humanOut, &humanErr, tc.record, false, now); err != nil {
 				t.Fatal(err)
 			}
-			if humanErr.String() != tc.wantHuman {
-				t.Errorf("human stderr=%q want=%q", humanErr.String(), tc.wantHuman)
+			wantHuman := tc.wantHuman
+			if tc.record.Status == contract.RunQueued {
+				wantHuman += wantQueuedWaitHint
+			}
+			if humanErr.String() != wantHuman {
+				t.Errorf("human stderr=%q want=%q", humanErr.String(), wantHuman)
 			}
 			if humanOut.Len() != 0 {
 				t.Errorf("human stdout=%q want empty", humanOut.String())
@@ -333,7 +347,11 @@ func TestExecWaitingProvenReasonsAndGuards(t *testing.T) {
 			if err := json.Unmarshal(jsonOut.Bytes(), &event); err != nil {
 				t.Fatalf("decode JSON heartbeat %q: %v", jsonOut.String(), err)
 			}
-			if event["type"] != "heartbeat" || event["reason"] != tc.wantJSON {
+			wantJSONLine := fmt.Sprintf("wefty: run %s is %s; %s\n", tc.record.RunID, tc.record.Status, tc.wantJSON)
+			if jsonErr.String() != wantJSONLine {
+				t.Errorf("JSON stderr=%q want=%q", jsonErr.String(), wantJSONLine)
+			}
+			if event["type"] != "heartbeat" || event["stream"] != "stderr" || event["reason"] != tc.wantJSON || event["text"] != wantJSONLine {
 				t.Errorf("JSON event=%v want reason=%q", event, tc.wantJSON)
 			}
 		})
