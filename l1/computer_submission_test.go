@@ -425,8 +425,9 @@ func liveComputerTokenScopeWithReconcileInterval(t *testing.T, name string, inte
 // at L3. A Computer that is not meant to be running has no submission scope.
 func TestComputerTokenScopeProofRefusesAStoppingComputer(t *testing.T) {
 	for _, verb := range []struct {
-		name   string
-		mutate func(t *testing.T, h *integrationHarness, computer Computer) Computer
+		name         string
+		startAttempt bool
+		mutate       func(t *testing.T, h *integrationHarness, computer Computer) Computer
 	}{
 		{
 			name: "stop",
@@ -440,7 +441,8 @@ func TestComputerTokenScopeProofRefusesAStoppingComputer(t *testing.T) {
 			},
 		},
 		{
-			name: "restart of a running resource latch",
+			name:         "restart of a running resource latch",
+			startAttempt: true,
 			mutate: func(t *testing.T, h *integrationHarness, computer Computer) Computer {
 				failure, err := json.Marshal(contract.SpawnFailure{Code: contract.SpawnFailureInsufficientDisk,
 					Message: "durable allocation is latched"})
@@ -470,6 +472,21 @@ func TestComputerTokenScopeProofRefusesAStoppingComputer(t *testing.T) {
 	} {
 		t.Run(verb.name, func(t *testing.T) {
 			h, computer, claim := liveComputerTokenScope(t, "scope-"+strings.ReplaceAll(verb.name, " ", "-"))
+			if verb.startAttempt {
+				// Quiescence reports runtime completion, which requires durable Started evidence.
+				if _, err := h.store.ObserveAttemptImage(t.Context(), "fabric-computer-node", claim.Job.JobID,
+					claim.Lease.AttemptID, testImageObservation(claim.Lease.FencingToken)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := h.store.StartAttempt(t.Context(), "fabric-computer-node", claim.Job.JobID,
+					claim.Lease.AttemptID, StartedRequest{FencingToken: claim.Lease.FencingToken}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := testReads(h.store).ProveComputerTokenScope(t.Context(), computer.ComputerID,
+					claim.Lease.AttemptID, "fabric-computer-node", ""); err != nil {
+					t.Fatalf("scope proof after Started = %v", err)
+				}
+			}
 			after := verb.mutate(t, h, computer)
 			if after.CurrentJob.State != contract.JobStopping || after.ReconfigurationPhase != ComputerReconfigurationStable {
 				t.Fatalf("%s did not leave a draining attempt behind: job=%q phase=%q", verb.name,
