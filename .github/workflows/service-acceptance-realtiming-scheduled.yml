@@ -180,10 +180,10 @@ jobs:
       WAYLAND_COMPUTER_IMAGE_NAME: ghcr.io/derek-x-wang/wefty-computer-wayland-reference
       COMPUTER_VARIANT: ${{ matrix.image }}
       # The pinned runtime of the Linux rows, read by the asset cache key too.
-      CONTAINERD_VERSION: 2.3.7
+      CONTAINERD_VERSION: 2.3.8
       # SHA-256 pins for linux/amd64; they must match WEFTY_OCI_CI_RELEASE_SHA256
       # in scripts/oci-tested-versions.env (drift test in runner/ocicontrol).
-      CONTAINERD_SHA256_LINUX_AMD64: 09a1b669ac6d21e7e24c3c33a9805b48987ba5845e8d88f039c47013a0c0025c
+      CONTAINERD_SHA256_LINUX_AMD64: 71ff9e76ddf3091f3e8a19dac67a13ebdaa2c3c6d1202b582d30321208fe6597
       RUNC_VERSION: 1.5.1
       RUNC_SHA256_LINUX_AMD64: 177df879d50c913eb205e898d5c1c05a18f574053c0ce5524c471208eaf06f6f
     steps:

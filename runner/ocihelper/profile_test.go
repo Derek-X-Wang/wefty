@@ -25,7 +25,7 @@ func TestRuntimeSpecGoldens(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			input := goldenRuntimeSpecInput(t, test.architecture)
 			test.configure(&input)
-			seccompFixture := filepath.Join("testdata", "containerd-v2.3.7", "seccomp-linux-"+test.architecture+".json")
+			seccompFixture := filepath.Join("testdata", "containerd-v2.3.8", "seccomp-linux-"+test.architecture+".json")
 			dependencies := goldenDependencies(t, seccompFixture)
 			regenerate := os.Getenv("UPDATE_OCI_PROFILE_GOLDENS") == "1" && runtime.GOOS == "linux" && runtime.GOARCH == test.architecture
 			if regenerate {
@@ -41,7 +41,7 @@ func TestRuntimeSpecGoldens(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			goldenPath := filepath.Join("testdata", "containerd-v2.3.7", test.golden)
+			goldenPath := filepath.Join("testdata", "containerd-v2.3.8", test.golden)
 			actual := redactSensitiveEnvironment(t, marshalRuntimeSpecIndented(t, spec), input.Workload.SensitiveEnvironment)
 			if regenerate {
 				if err := os.WriteFile(goldenPath, actual, 0o644); err != nil {
@@ -153,7 +153,7 @@ func TestContainerdSeccompSocketDomainsServeWeftyWorkloads(t *testing.T) {
 	denied := map[string]uint64{"AF_ALG": 38, "AF_VSOCK": 40, "AF_MAX (first undefined family)": 46}
 	for _, architecture := range []string{"amd64", "arm64"} {
 		t.Run(architecture, func(t *testing.T) {
-			payload, err := os.ReadFile(filepath.Join("testdata", "containerd-v2.3.7", "seccomp-linux-"+architecture+".json"))
+			payload, err := os.ReadFile(filepath.Join("testdata", "containerd-v2.3.8", "seccomp-linux-"+architecture+".json"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -221,7 +221,7 @@ func TestCanonicalDocumentCrossesContainerdBoundaryWithoutReserialization(t *tes
 	input := goldenRuntimeSpecInput(t, "amd64")
 	input.Workload.Limits.MemoryBytes = math.MaxInt64
 	spec, err := buildRuntimeSpec(context.Background(), input,
-		goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.7", "seccomp-linux-amd64.json")))
+		goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.8", "seccomp-linux-amd64.json")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +259,7 @@ func TestCanonicalDocumentCrossesContainerdBoundaryWithoutReserialization(t *tes
 
 func TestNamedAndNumericImageUsersChooseDifferentSupplementalLookup(t *testing.T) {
 	input := goldenRuntimeSpecInput(t, "amd64")
-	dependencies := goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.7", "seccomp-linux-amd64.json"))
+	dependencies := goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.8", "seccomp-linux-amd64.json"))
 	named, err := buildRuntimeSpec(context.Background(), input, dependencies)
 	if err != nil {
 		t.Fatal(err)
@@ -403,7 +403,7 @@ func TestComputerDiskMakesRootReadOnlyAndBoundsWritableScratch(t *testing.T) {
 	input.ManagedVolumeSources = map[ManagedVolumeKind]string{ManagedVolumeComputerDisk: "/run/wefty/fixtures/computer-disk"}
 	input.ComputerControlSource = "/run/wefty/fixtures/control"
 	spec, err := buildRuntimeSpec(context.Background(), input,
-		goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.7", "seccomp-linux-amd64.json")))
+		goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.8", "seccomp-linux-amd64.json")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -504,7 +504,7 @@ func TestOperatorMountsSortParentsBeforeChildren(t *testing.T) {
 	}
 	input.OperatorMountSources = []string{"/mnt/wefty/operator/child", "/mnt/wefty/operator/parent"}
 	spec, err := buildRuntimeSpec(context.Background(), input,
-		goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.7", "seccomp-linux-amd64.json")))
+		goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.8", "seccomp-linux-amd64.json")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -553,7 +553,7 @@ func TestHelperTranslatesOperatorMountSourcesBeforeGuestValidation(t *testing.T)
 func TestRuntimeSpecHasNoRawDefaultsOrEscapeHatches(t *testing.T) {
 	input := goldenRuntimeSpecInput(t, "amd64")
 	spec, err := buildRuntimeSpec(context.Background(), input,
-		goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.7", "seccomp-linux-amd64.json")))
+		goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.8", "seccomp-linux-amd64.json")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -845,7 +845,7 @@ func TestRuntimeSpecConstructionRejectsEveryInvalidBranch(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			input := goldenRuntimeSpecInput(t, "amd64")
-			dependencies := goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.7", "seccomp-linux-amd64.json"))
+			dependencies := goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.8", "seccomp-linux-amd64.json"))
 			if test.mutateInput != nil {
 				test.mutateInput(&input)
 			}
@@ -913,7 +913,7 @@ func TestComputerIdentityMountSourcesCrossValidationBoundary(t *testing.T) {
 			break
 		}
 	}
-	dependencies := goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.7", "seccomp-linux-amd64.json"))
+	dependencies := goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.8", "seccomp-linux-amd64.json"))
 	machineID := computerStorageIdentityAt(input.ManagedVolumeSources[ManagedVolumeComputerDisk]).MachineID
 	seen := map[string]bool{}
 	dependencies.validateSource = func(path string, _ []string, regularOnly bool) error {
@@ -970,7 +970,7 @@ func TestRuntimeSpecDocumentRejectsMountSwapAfterBuild(t *testing.T) {
 	input.OperatorMountSources = []string{translatedSource}
 
 	retained := &retainedMountSources{}
-	dependencies := goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.7", "seccomp-linux-amd64.json"))
+	dependencies := goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.8", "seccomp-linux-amd64.json"))
 	dependencies.validateSource = retained.validate
 	spec, err := buildRuntimeSpec(context.Background(), input, dependencies)
 	if err != nil {
@@ -1245,7 +1245,7 @@ func TestComputerScratchAndSeatStatusStayWithinHalfMemory(t *testing.T) {
 			}
 		}
 		input.Workload.Limits.MemoryBytes = limit
-		spec, err := buildRuntimeSpec(context.Background(), input, goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.7", "seccomp-linux-amd64.json")))
+		spec, err := buildRuntimeSpec(context.Background(), input, goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.8", "seccomp-linux-amd64.json")))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1303,12 +1303,12 @@ func TestComputerStatusCannotBeShadowedByOperatorMount(t *testing.T) {
 	for _, target := range []string{"/wefty/seat-status", "/wefty/seat-status/1.json"} {
 		input.Workload.OperatorMounts = []OperatorMount{{NodePath: "/host/status", ContainerPath: target, ReadOnly: true}}
 		input.OperatorMountSources = []string{"/mnt/wefty/operator/status"}
-		if _, err := buildRuntimeSpec(context.Background(), input, goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.7", "seccomp-linux-amd64.json"))); err == nil {
+		if _, err := buildRuntimeSpec(context.Background(), input, goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.8", "seccomp-linux-amd64.json"))); err == nil {
 			t.Fatalf("status mount shadow accepted: %s", target)
 		}
 	}
 	input.Workload.OperatorMounts = []OperatorMount{{NodePath: "/host/status", ContainerPath: "/data"}}
-	if _, err := buildRuntimeSpec(context.Background(), input, goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.7", "seccomp-linux-amd64.json"))); err == nil || !strings.Contains(err.Error(), "read-only") {
+	if _, err := buildRuntimeSpec(context.Background(), input, goldenDependencies(t, filepath.Join("testdata", "containerd-v2.3.8", "seccomp-linux-amd64.json"))); err == nil || !strings.Contains(err.Error(), "read-only") {
 		t.Fatalf("writable operator mount accepted: %v", err)
 	}
 }
