@@ -21,7 +21,7 @@ func TestHeldStoppedRestartHintCLI(t *testing.T) {
 		replay   bool
 	}{
 		{name: "accepted"},
-		{name: "concurrent intent change", conflict: contract.ErrorStaleIntentRevision},
+		{name: "recovered since the hint", conflict: contract.ErrorStaleIntentRevision},
 		{name: "concurrent storage change", conflict: contract.ErrorStorageReferenceConflict},
 		{name: "committed read recovery", replay: true},
 	} {
@@ -45,18 +45,23 @@ func TestHeldStoppedRestartHintCLI(t *testing.T) {
 					}
 					w.WriteHeader(http.StatusNotFound)
 					_ = json.NewEncoder(w).Encode(contract.ErrorResponse{Error: contract.APIError{Code: contract.ErrorNotFound}})
-				case 2, 3:
+				case 2:
 					if r.Method != http.MethodGet || r.URL.Path != "/v1/computers/computer_1" {
 						t.Errorf("Computer lookup = %s %s", r.Method, r.URL.Path)
 					}
+					// Target resolution sees a later recovery, but the request
+					// must keep the values the hint observed.
 					snapshot := computer
-					if n == 2 {
-						// Target resolution precedes the explicit current-tuple read.
-						snapshot.IntentRevision--
-						snapshot.StorageGeneration--
+					switch tc.conflict {
+					case contract.ErrorStaleIntentRevision:
+						snapshot.IntentRevision++
+						snapshot.AppliedRevision++
+						snapshot.CurrentJob.State = contract.JobRunning
+					case contract.ErrorStorageReferenceConflict:
+						snapshot.StorageGeneration++
 					}
 					_ = json.NewEncoder(w).Encode(snapshot)
-				case 4, 5:
+				case 3, 4:
 					if r.Method != http.MethodPost || r.URL.Path != "/v1/computers/computer_1/restart" {
 						t.Errorf("restart = %s %s", r.Method, r.URL.Path)
 					}
@@ -69,7 +74,7 @@ func TestHeldStoppedRestartHintCLI(t *testing.T) {
 						_ = json.NewEncoder(w).Encode(contract.ErrorResponse{Error: contract.APIError{Code: tc.conflict}})
 						return
 					}
-					if tc.replay && n == 4 {
+					if tc.replay && n == 3 {
 						w.Header().Set("Mutation-Applied", "true")
 						w.Header().Set("Idempotent-Replay", "false")
 						writeCommittedReadUnavailable(w, true)
@@ -95,16 +100,16 @@ func TestHeldStoppedRestartHintCLI(t *testing.T) {
 			})
 			withRetryWait(t, func(context.Context, time.Duration) error { return nil })
 			var stdout, stderr bytes.Buffer
-			args := strings.Fields("wefty services restart computer_1 --expect-current --idempotency-key KEY")[1:]
+			args := strings.Fields("wefty services restart computer_1 --intent-revision 7 --storage-id storage_1 --storage-generation 3 --idempotency-key KEY")[1:]
 			err := execute(t.Context(), clients, true, args, &stdout, &stderr)
 			if tc.conflict != "" {
 				var response *apiResponseError
-				if !errors.As(err, &response) || response.APIError.Code != tc.conflict || commandExitCode(err) != exitConflict || requests.Load() != 4 {
+				if !errors.As(err, &response) || response.APIError.Code != tc.conflict || commandExitCode(err) != exitConflict || requests.Load() != 3 {
 					t.Fatalf("conflict = %v, requests = %d, stdout = %s", err, requests.Load(), stdout.String())
 				}
 				return
 			}
-			wantRequests := int32(4)
+			wantRequests := int32(3)
 			if tc.replay {
 				wantRequests++
 			}

@@ -461,11 +461,17 @@ func TestStorageOperationFailureBudgetEndsResetBeforePublication(t *testing.T) {
 		if ended.DesiredState != contract.ServiceDesiredRunning {
 			t.Fatalf("ended running reset desired_state = %q", ended.DesiredState)
 		}
-		assertHeldStoppedStartRefusal(t, h, ended)
-		restarted, _, err := h.store.RestartComputer(context.Background(), ended.ComputerID, ComputerRestartRequest{
-			ComputerMutationPrecondition: computerPrecondition(ended, "operator"), IdempotencyKey: "after-failed-reset"})
-		if err != nil {
-			t.Fatal(err)
+		hint := assertHeldStoppedStartRefusal(t, h, ended)
+		var shownID, targetID string
+		hinted := ComputerRestartRequest{IdempotencyKey: "after-failed-reset"}
+		hinted.Actor = "operator"
+		if _, err := fmt.Sscanf(hint, "Computer %q is held stopped; use wefty services restart %s --intent-revision %d --storage-id %s --storage-generation %d --idempotency-key KEY",
+			&shownID, &targetID, &hinted.IntentRevision, &hinted.StorageID, &hinted.StorageGeneration); err != nil {
+			t.Fatalf("parse restart hint %q: %v", hint, err)
+		}
+		restarted, _, err := h.store.RestartComputer(context.Background(), targetID, hinted)
+		if err != nil || restarted.CurrentJob.State != contract.JobQueued {
+			t.Fatalf("restart from hint = %#v err=%v", restarted, err)
 		}
 		assertUnchangedStart := func(computer Computer) {
 			t.Helper()
@@ -481,6 +487,39 @@ func TestStorageOperationFailureBudgetEndsResetBeforePublication(t *testing.T) {
 		if claim.ComputerStorage == nil || claim.ComputerStorage.StorageGeneration != failed.OldGeneration ||
 			claim.ComputerStorage.IntentRevision <= failed.IntentRevision {
 			t.Fatalf("restart after failed reset at revision %d claims %#v", failed.IntentRevision, claim.ComputerStorage)
+		}
+
+		// A Seat-request Computer admits an active restart, so only the observed
+		// values in the old hint protect the workload that recovered since.
+		if _, err := h.store.db.Exec("UPDATE computers SET seat_request_made=1 WHERE computer_id=?", running.ComputerID); err != nil {
+			t.Fatal(err)
+		}
+		recovered, err := h.store.GetComputer(t.Context(), running.ComputerID)
+		if err != nil || !recovered.SeatRequestMade || recovered.CurrentJob.State != contract.JobRunning {
+			t.Fatalf("recovered Seat-request Computer = %#v err=%v", recovered, err)
+		}
+		assertStillRunning := func() {
+			t.Helper()
+			current, err := h.store.GetComputer(t.Context(), recovered.ComputerID)
+			if err != nil || current.IntentRevision != recovered.IntentRevision || current.CurrentJob.State != contract.JobRunning ||
+				current.CurrentJob.CurrentAttemptID != claim.Lease.AttemptID {
+				t.Fatalf("old hint disturbed recovered Computer = %#v err=%v", current, err)
+			}
+		}
+		if _, replay, err := h.store.RestartComputer(t.Context(), targetID, hinted); err != nil || !replay {
+			t.Fatalf("old hint with its used key: replay=%t err=%v", replay, err)
+		}
+		assertStillRunning()
+		hinted.IdempotencyKey = "second-operator"
+		if _, _, err := h.store.RestartComputer(t.Context(), targetID, hinted); errorCode(err) != contract.ErrorStaleIntentRevision {
+			t.Fatalf("old hint after recovery = %v, want stale intent revision", err)
+		}
+		assertStillRunning()
+		// The same request with refreshed values is an accepted active restart.
+		active, _, err := h.store.RestartComputer(t.Context(), targetID, ComputerRestartRequest{
+			ComputerMutationPrecondition: computerPrecondition(recovered, "operator"), IdempotencyKey: hinted.IdempotencyKey})
+		if err != nil || active.CurrentJob.State != contract.JobStopping {
+			t.Fatalf("deliberate active restart = %#v err=%v", active, err)
 		}
 	})
 	t.Run("Backup", func(t *testing.T) {
@@ -505,7 +544,8 @@ func TestStorageOperationFailureBudgetEndsResetBeforePublication(t *testing.T) {
 	})
 }
 
-func assertHeldStoppedStartRefusal(t *testing.T, h *integrationHarness, computer Computer) {
+// assertHeldStoppedStartRefusal returns the restart hint the refusal offered.
+func assertHeldStoppedStartRefusal(t *testing.T, h *integrationHarness, computer Computer) string {
 	t.Helper()
 	if computer.DesiredState != contract.ServiceDesiredRunning || computer.ReconfigurationPhase != ComputerReconfigurationStable ||
 		computer.IntentRevision != computer.AppliedRevision || computer.ReconfigurationRevision != nil ||
@@ -533,7 +573,8 @@ func assertHeldStoppedStartRefusal(t *testing.T, h *integrationHarness, computer
 	if startRefusal == nil || startRefusal.Code != contract.ErrorConflict || startRefusal.Details["required_operation"] != "restart" {
 		t.Fatalf("held Computer start action = %#v", startRefusal)
 	}
-	wantHint := fmt.Sprintf("Computer %q is held stopped; use wefty services restart %s --expect-current --idempotency-key KEY (POST /v1/computers/%s/restart)", computer.ComputerID, computer.ComputerID, computer.ComputerID)
+	wantHint := fmt.Sprintf("Computer %q is held stopped; use wefty services restart %s --intent-revision %d --storage-id %s --storage-generation %d --idempotency-key KEY (POST /v1/computers/%s/restart)",
+		computer.ComputerID, computer.ComputerID, computer.IntentRevision, computer.StorageID, computer.StorageGeneration, computer.ComputerID)
 	if startRefusal.Message != wantHint {
 		t.Fatalf("held Computer start hint = %q, want %q", startRefusal.Message, wantHint)
 	}
@@ -557,6 +598,7 @@ func assertHeldStoppedStartRefusal(t *testing.T, h *integrationHarness, computer
 		after.CurrentJob.NextRestartAt != nil || string(after.CurrentJob.LastFailure) != string(computer.CurrentJob.LastFailure) {
 		t.Fatalf("refused start changed Computer = %#v err=%v", after, err)
 	}
+	return startRefusal.Message
 }
 
 // A reset that published but cannot delete its predecessor ends

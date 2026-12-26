@@ -1094,7 +1094,9 @@ Computer intent whose Job is stopped with no scheduled restart
 refuses `start` with `conflict` and `required_operation=restart`. Only a queued
 Job can be claimed. This refusal uses the Job state and intent even if Storage
 reset retained a terminal Attempt ID or a later Storage operation replaced the
-last failure.
+last failure. Its suggested restart names the intent revision and Storage
+reference the refusal observed, so following it after a later recovery is
+refused instead of restarting the recovered Computer.
 
 `insufficient_memory` and `insufficient_disk` from launch
 or runtime are exact terminal latches: desired state remains `running`,
