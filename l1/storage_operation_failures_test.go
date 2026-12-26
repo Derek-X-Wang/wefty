@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -460,11 +461,23 @@ func TestStorageOperationFailureBudgetEndsResetBeforePublication(t *testing.T) {
 		if ended.DesiredState != contract.ServiceDesiredRunning {
 			t.Fatalf("ended running reset desired_state = %q", ended.DesiredState)
 		}
-		if _, _, err := h.store.RestartComputer(context.Background(), ended.ComputerID, ComputerRestartRequest{
-			ComputerMutationPrecondition: computerPrecondition(ended, "operator"), IdempotencyKey: "after-failed-reset"}); err != nil {
+		assertHeldStoppedStartRefusal(t, h, ended)
+		restarted, _, err := h.store.RestartComputer(context.Background(), ended.ComputerID, ComputerRestartRequest{
+			ComputerMutationPrecondition: computerPrecondition(ended, "operator"), IdempotencyKey: "after-failed-reset"})
+		if err != nil {
 			t.Fatal(err)
 		}
-		_, claim := startBackupComputer(t, h, node, ended)
+		assertUnchangedStart := func(computer Computer) {
+			t.Helper()
+			updated, err := h.store.SetComputerDesiredState(t.Context(), computer.ComputerID,
+				computerDesiredRequest(computer, contract.ServiceDesiredRunning, "operator"))
+			if err != nil || updated.IntentRevision != computer.IntentRevision || updated.CurrentJob.State != computer.CurrentJob.State {
+				t.Fatalf("idempotent start of %s = %#v err=%v", computer.CurrentJob.State, updated, err)
+			}
+		}
+		assertUnchangedStart(restarted)
+		running, claim := startBackupComputer(t, h, node, restarted)
+		assertUnchangedStart(running)
 		if claim.ComputerStorage == nil || claim.ComputerStorage.StorageGeneration != failed.OldGeneration ||
 			claim.ComputerStorage.IntentRevision <= failed.IntentRevision {
 			t.Fatalf("restart after failed reset at revision %d claims %#v", failed.IntentRevision, claim.ComputerStorage)
@@ -490,6 +503,47 @@ func TestStorageOperationFailureBudgetEndsResetBeforePublication(t *testing.T) {
 			t.Fatalf("reset after failed reset %#v = %#v", failed, next)
 		}
 	})
+}
+
+func assertHeldStoppedStartRefusal(t *testing.T, h *integrationHarness, computer Computer) {
+	t.Helper()
+	operator := h.client(fabric.Identity{NodeID: "operator", Tags: []string{DefaultClientPrincipalTag}})
+	path := "/v1/computers/" + computer.ComputerID
+	status, _, body := h.do(operator, http.MethodGet, path, nil)
+	var before Computer
+	if err := json.Unmarshal(body, &before); err != nil || status != http.StatusOK {
+		t.Fatalf("held Computer read = %d %s err=%v", status, body, err)
+	}
+	var startRefusal *contract.APIError
+	restartAllowed := false
+	for _, action := range before.AllowedActions {
+		if action.Verb == "start" {
+			startRefusal = action.RefusedBecause
+		}
+		if action.Verb == "restart" {
+			restartAllowed = action.RefusedBecause == nil
+		}
+	}
+	if startRefusal == nil || startRefusal.Code != contract.ErrorConflict || startRefusal.Details["required_operation"] != "restart" {
+		t.Fatalf("held Computer start action = %#v", startRefusal)
+	}
+	if !restartAllowed {
+		t.Fatal("held Computer does not advertise restart")
+	}
+	status, headers, body := h.do(operator, http.MethodPut, path+"/desired-state",
+		computerDesiredRequest(computer, contract.ServiceDesiredRunning, "operator"))
+	var refusal contract.ErrorResponse
+	if err := json.Unmarshal(body, &refusal); err != nil || status != http.StatusConflict ||
+		refusal.Error.Code != startRefusal.Code || refusal.Error.Message != startRefusal.Message ||
+		refusal.Error.Details["required_operation"] != "restart" || headers.Get("Mutation-Applied") != "" {
+		t.Fatalf("held Computer start = %d %s err=%v", status, body, err)
+	}
+	after, err := h.store.GetComputer(t.Context(), computer.ComputerID)
+	if err != nil || after.IntentRevision != computer.IntentRevision || after.AppliedRevision != computer.AppliedRevision ||
+		after.DesiredState != computer.DesiredState || after.CurrentJob.State != computer.CurrentJob.State ||
+		after.CurrentJob.DesiredState != computer.CurrentJob.DesiredState || after.CurrentJob.CurrentAttemptID != computer.CurrentJob.CurrentAttemptID {
+		t.Fatalf("refused start changed Computer = %#v err=%v", after, err)
+	}
 }
 
 // A reset that published but cannot delete its predecessor ends
@@ -1033,4 +1087,5 @@ func TestCleanupOwedResetOfARunningComputerStaysStopped(t *testing.T) {
 		serviceDesired != string(contract.ServiceDesiredStopped) {
 		t.Fatalf("cleanup-owed reset service desired state = %q err=%v", serviceDesired, err)
 	}
+	assertHeldStoppedStartRefusal(t, h, ended)
 }

@@ -870,6 +870,7 @@ func TestReconfigurationAbortRequiresDeadBoundNodeAndLeavesExplicitRestart(t *te
 		aborted.CurrentJob.DesiredState != contract.ServiceDesiredStopped || len(aborted.CurrentJob.LastFailure) == 0 {
 		t.Fatalf("aborted Computer = %#v", aborted)
 	}
+	assertHeldStoppedStartRefusal(t, h, aborted)
 	var retired int64
 	if err := h.store.db.QueryRow(`SELECT COUNT(*) FROM computer_job_projections
 		WHERE computer_id=? AND current=0 AND retired_ns IS NOT NULL`, computer.ComputerID).Scan(&retired); err != nil || retired != 1 {

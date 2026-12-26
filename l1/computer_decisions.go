@@ -35,6 +35,18 @@ func computerDesiredDecision(ctx context.Context, tx readModel, computer Compute
 			"computer_id": computerID, "required_operation": "restart",
 		}, "Computer %q is latched failed; use POST /v1/computers/%s/restart", computerID, computerID)
 	}
+	// A completed reconfiguration can hold the service stopped while retaining
+	// the Computer's running intent. Start would accept that same intent without
+	// queuing the service. Require an explicit restart to advance the intent.
+	if request.DesiredState == contract.ServiceDesiredRunning && computer.DesiredState == contract.ServiceDesiredRunning &&
+		computer.AppliedRevision == computer.IntentRevision && computer.ReconfigurationRevision == nil &&
+		computer.CurrentJob.State == contract.JobStopped &&
+		computer.CurrentJob.ServiceJob != nil && computer.CurrentJob.DesiredState == contract.ServiceDesiredStopped &&
+		computer.CurrentJob.NextRestartAt == nil {
+		return false, protocolErrorWithDetails(contract.ErrorConflict, map[string]any{
+			"computer_id": computerID, "required_operation": "restart",
+		}, "Computer %q is held stopped; use wefty services restart %s --idempotency-key KEY (POST /v1/computers/%s/restart)", computerID, computerID, computerID)
+	}
 	return backupStopWins, nil
 }
 
