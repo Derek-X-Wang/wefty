@@ -34,48 +34,10 @@ const linuxRootFaultBound = 90 * time.Second
 // restoration could never even start its FIFO write, and the helper units would
 // stay down for every later test in this sequential lane.
 func requestLinuxRootFault(ctx context.Context, fifo, directory, action string) error {
-	done := filepath.Join(directory, action+".done")
-	failure := filepath.Join(directory, action+".failed")
-	_ = os.Remove(done)
-	_ = os.Remove(failure)
-	command := exec.CommandContext(ctx, "sh", "-c", `printf '%s\n' "$1" > "$2"`, "wefty-fault", action, fifo)
-	if output, err := command.CombinedOutput(); err != nil {
-		recordLinuxRootFaultFailurePhase(action, "submission_unconfirmed")
-		return fmt.Errorf("trigger fault %s: %w\n%s", action, err, output)
-	}
-	for ctx.Err() == nil {
-		if _, err := os.Stat(done); err == nil {
-			return nil
-		}
-		if payload, err := os.ReadFile(failure); err == nil {
-			recordLinuxRootFaultFailurePhase(action, "root_assertion_failed")
-			return fmt.Errorf("root assertion %s failed: %s", action, payload)
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	recordLinuxRootFaultFailurePhase(action, "acknowledgement_unconfirmed")
-	return fmt.Errorf("fault %s did not complete", action)
-}
-
-// Preserve the already-classified failure phase in the existing unconditional
-// CI diagnostics. Only the synthetic actions from #1732 are recorded. Evidence
-// is best effort and does not affect the original fault result.
-func recordLinuxRootFaultFailurePhase(action, phase string) {
-	switch action {
-	case "kill-helper:service-restart-survival", "stop-helper-topology", "start-helper-topology":
-	default:
-		return
-	}
-	directory := os.Getenv(realTimingEvidenceEnvironment)
-	if directory == "" {
-		return
-	}
-	file, err := os.OpenFile(filepath.Join(directory, "linux-oci-diagnostics.status.txt"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
-	if err != nil {
-		return
-	}
-	_, _ = fmt.Fprintf(file, "root_fault_failure action=%s phase=%s\n", action, phase)
-	_ = file.Close()
+	return requestLinuxRootFaultWithSubmit(ctx, directory, action, func() ([]byte, error) {
+		command := exec.CommandContext(ctx, "sh", "-c", `printf '%s\n' "$1" > "$2"`, "wefty-fault", action, fifo)
+		return command.CombinedOutput()
+	})
 }
 
 // claimPairFaultSupervisor is the lane's root fault channel, resolved once in

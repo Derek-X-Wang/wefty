@@ -31,8 +31,6 @@ import (
 	processrunner "github.com/Derek-X-Wang/wefty/runner/process"
 )
 
-const realTimingEvidenceEnvironment = "WEFTY_REALTIME_EVIDENCE_DIR"
-
 func TestOCIPrestartRuntimeUnavailablePersistsWallClockBackoffAtProductionTimings(t *testing.T) {
 	databasePath := filepath.Join(t.TempDir(), "oci-realtime.sqlite")
 	store, err := l1.OpenStore(databasePath, l1.StoreOptions{
