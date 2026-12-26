@@ -484,6 +484,38 @@ func TestComputerTokenScopeProofRefusesAStoppingComputer(t *testing.T) {
 				claim.Lease.AttemptID, "fabric-computer-node", ""); errorCode(err) != contract.ErrorForbidden {
 				t.Fatalf("scope proof after %s = (%#v, %v), want forbidden", verb.name, proof, err)
 			}
+			if after.DesiredState == contract.ServiceDesiredRunning {
+				// An accepted active restart can complete quiescence into a stopped
+				// Job with running service intent. It is not an aborted reconfiguration.
+				finishBackupQuiescence(t, h, claim, "active-restart-quiesced")
+				quiesced, err := h.store.GetComputer(t.Context(), computer.ComputerID)
+				if err != nil || quiesced.CurrentJob.State != contract.JobStopped ||
+					quiesced.DesiredState != contract.ServiceDesiredRunning || quiesced.ReconfigurationPhase != ComputerReconfigurationStable ||
+					quiesced.ReconfigurationRevision != nil || quiesced.CurrentJob.CurrentAttemptID != "" ||
+					quiesced.CurrentJob.DesiredState != contract.ServiceDesiredRunning || quiesced.CurrentJob.NextRestartAt != nil ||
+					quiesced.IntentRevision != after.IntentRevision || quiesced.AppliedRevision != after.IntentRevision ||
+					len(quiesced.CurrentJob.LastFailure) != 0 {
+					t.Fatalf("active restart quiescence = %#v err=%v", quiesced, err)
+				}
+				operator := h.client(fabric.Identity{NodeID: "operator", Tags: []string{DefaultClientPrincipalTag}})
+				status, headers, body := h.do(operator, http.MethodPut, "/v1/computers/"+computer.ComputerID+"/desired-state",
+					computerDesiredRequest(quiesced, contract.ServiceDesiredRunning, "operator"))
+				var unchanged Computer
+				if err := json.Unmarshal(body, &unchanged); err != nil || status != http.StatusAccepted ||
+					headers.Get("Mutation-Applied") != "false" || unchanged.IntentRevision != quiesced.IntentRevision ||
+					unchanged.CurrentJob.State != quiesced.CurrentJob.State {
+					t.Fatalf("start after accepted active restart = %d %s err=%v", status, body, err)
+				}
+				startAllowed := false
+				for _, action := range unchanged.AllowedActions {
+					if action.Verb == "start" {
+						startAllowed = action.RefusedBecause == nil
+					}
+				}
+				if !startAllowed {
+					t.Fatal("start action refused after accepted active restart")
+				}
+			}
 		})
 	}
 }

@@ -1012,6 +1012,10 @@ func TestResetAndGrowAbortRemainRetryableAndFenceLateAcknowledgement(t *testing.
 					t.Fatalf("reset retry generation = %d err=%v", maximum, err)
 				}
 			} else {
+				if aborted.DesiredState != contract.ServiceDesiredRunning || aborted.CurrentJob.DesiredState != contract.ServiceDesiredRunning {
+					t.Fatalf("grow abort running intent = %#v", aborted)
+				}
+				assertHeldStoppedStartRefusal(t, h, aborted)
 				row, err := readComputerGrowByRevision(t.Context(), h.store.db, aborted.ComputerID, computer.IntentRevision)
 				if err != nil {
 					t.Fatal(err)

@@ -41,11 +41,19 @@ func computerDesiredDecision(ctx context.Context, tx readModel, computer Compute
 	if request.DesiredState == contract.ServiceDesiredRunning && computer.DesiredState == contract.ServiceDesiredRunning &&
 		computer.AppliedRevision == computer.IntentRevision && computer.ReconfigurationRevision == nil &&
 		computer.CurrentJob.State == contract.JobStopped &&
-		computer.CurrentJob.ServiceJob != nil && computer.CurrentJob.DesiredState == contract.ServiceDesiredStopped &&
-		computer.CurrentJob.NextRestartAt == nil {
-		return false, protocolErrorWithDetails(contract.ErrorConflict, map[string]any{
-			"computer_id": computerID, "required_operation": "restart",
-		}, "Computer %q is held stopped; use wefty services restart %s --idempotency-key KEY (POST /v1/computers/%s/restart)", computerID, computerID, computerID)
+		computer.CurrentJob.ServiceJob != nil && computer.CurrentJob.NextRestartAt == nil {
+		job := computer.CurrentJob
+		// Abort also holds a detached Job stopped when grow or Custody export
+		// left its service intent running. The abort records this typed latch;
+		// an explicit restart clears it before its own quiescence can stop a Job.
+		var failure contract.SpawnFailure
+		aborted := job.DesiredState == contract.ServiceDesiredRunning && job.CurrentAttemptID == "" &&
+			json.Unmarshal(job.LastFailure, &failure) == nil && failure.Code == contract.SpawnFailureReconfigurationAborted
+		if job.DesiredState == contract.ServiceDesiredStopped || aborted {
+			return false, protocolErrorWithDetails(contract.ErrorConflict, map[string]any{
+				"computer_id": computerID, "required_operation": "restart",
+			}, "Computer %q is held stopped; use wefty services restart %s --idempotency-key KEY (POST /v1/computers/%s/restart)", computerID, computerID, computerID)
+		}
 	}
 	return backupStopWins, nil
 }
