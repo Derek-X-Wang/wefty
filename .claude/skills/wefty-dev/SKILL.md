@@ -82,9 +82,12 @@ existing approvals.
 ## CI shape
 
 `contract-gate.yml` (PR + main): acceptance-image, unit, debian-systemd-252,
-sqlite-integration, mac-linux matrix, service-acceptance, dogfood-workflow
-and branch-gates-workflow — all secretless by construction; `all-tests-pass`
-aggregates fail-closed and is the required aggregate check. `tsnet-smoke.yml`
+sqlite-integration, Linux runner and three parallel Linux service-acceptance
+legs, macos-contract, dogfood-workflow and branch-gates-workflow — all secretless
+by construction. The single macos-contract job runs the ordinary Go suite, the
+tagged cmd/wefty suite and the remaining tagged packages serially with isolated
+segment state. Its three results and job result are required by `all-tests-pass`,
+the fail-closed required aggregate check. `tsnet-smoke.yml`
 (main + weekly, never PRs) holds the only secret; armed via repo variable
 `TSNET_SMOKE_REQUIRED=true`. `tsnet-headscale.yml` (PR + main, secretless)
 runs the four `tsnet_smoke` tests and a tagged-key negative control against a
