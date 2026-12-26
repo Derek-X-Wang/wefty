@@ -43,7 +43,10 @@ import (
 
 const gracefulDrainTimeout = 30 * time.Second
 
-var version = "dev"
+var (
+	version = "dev"
+	commit  = ""
+)
 
 // Installed startup fails closed when the kernel boot identity is unavailable.
 // Tests inject this reader without changing the production admission policy.

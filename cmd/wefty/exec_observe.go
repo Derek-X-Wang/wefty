@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Derek-X-Wang/wefty/contract"
 	"github.com/Derek-X-Wang/wefty/fabric/local"
 	"github.com/Derek-X-Wang/wefty/l1"
+	"github.com/Derek-X-Wang/wefty/l3"
 )
 
 // Attached exec outlasts transient read failures. A successful read ends the
@@ -143,7 +145,7 @@ func observeExecRunOutput(ctx context.Context, clients *apiClients, runID, nodeI
 			return record, nil
 		}
 		if queuedRunIsWaiting(record.Status) && time.Since(started) >= followWaitingNoticeAfter {
-			if err = waiting.announce(ctx, clients, stdout, stderr, runID, record.Status, jsonOutput, time.Now()); err != nil {
+			if err = waiting.announce(ctx, clients, stdout, stderr, record, jsonOutput, time.Now()); err != nil {
 				return record, err
 			}
 		}
@@ -201,33 +203,17 @@ type execWaitingAnnouncer struct {
 	reasonKey string
 }
 
-func (a *execWaitingAnnouncer) announce(ctx context.Context, clients *apiClients, stdout, stderr io.Writer, runID string, status contract.RunState, jsonOutput bool, now time.Time) error {
+func (a *execWaitingAnnouncer) announce(ctx context.Context, clients *apiClients, stdout, stderr io.Writer, record contract.RunRecord, jsonOutput bool, now time.Time) error {
 	if !a.checkedAt.IsZero() && now.Sub(a.checkedAt) < time.Minute {
 		return nil
 	}
 	a.checkedAt = now
-	reason := "waiting for a node to start it"
-	key := reason
-	if unavailable, _ := unschedulableReason(ctx, clients, runID); unavailable != "" {
-		reason += " (no eligible node: " + unavailable + ")"
-		key = reason
-	} else if a.nodeID != "" {
-		probeCtx, stop := context.WithTimeout(ctx, statusProbeBudget)
-		node, err := clients.getNode(probeCtx, a.nodeID)
-		stop()
-		if err == nil && node.NodeID == a.nodeID && node.Capabilities["kind:process"] {
-			load := readLocalNodeLoad(clients, node)
-			if load.Holding {
-				reason = fmt.Sprintf("this machine is busy (load %.2f, limit %.2f), so it starts when the load drops", *load.Average, load.Limit)
-				key = "machine_busy"
-			}
-		}
-	}
+	reason, key := execWaitingReason(ctx, clients, a.nodeID, record, jsonOutput, now)
 	if a.reasonKey == key {
 		return nil
 	}
 	a.reasonKey = key
-	line := fmt.Sprintf("wefty: run %s is %s; %s\n", runID, status, reason)
+	line := fmt.Sprintf("wefty: run %s is %s; %s\n", record.RunID, record.Status, reason)
 	if _, err := io.WriteString(stderr, line); err != nil {
 		return err
 	}
@@ -240,4 +226,67 @@ func (a *execWaitingAnnouncer) announce(ctx context.Context, clients *apiClients
 		}{"heartbeat", contract.LogStderr, line, reason})
 	}
 	return nil
+}
+
+func execWaitingReason(ctx context.Context, clients *apiClients, nodeID string, record contract.RunRecord, jsonOutput bool, now time.Time) (string, string) {
+	if !jsonOutput && record.DispatchHold != nil && (record.Status == contract.RunPending || record.Status == contract.RunDispatching) {
+		if holdReason := strings.TrimSpace(record.DispatchHold.Reason); holdReason != "" {
+			return fmt.Sprintf("dispatch held (%s)", holdReason), "dispatch_hold:" + holdReason
+		}
+		return "dispatch held", "dispatch_hold"
+	}
+	if jsonOutput {
+		if unavailable, _ := unschedulableReason(ctx, clients, record.RunID); unavailable != "" {
+			reason := "waiting for a node to start it (no eligible node: " + unavailable + ")"
+			return reason, reason
+		}
+	} else if unavailable := verifiedRunUnschedulableReason(ctx, clients, record); unavailable != "" {
+		reason := "waiting for a node to start it (no eligible node: " + unavailable + ")"
+		return reason, reason
+	}
+	if nodeID != "" {
+		probeCtx, stop := context.WithTimeout(ctx, statusProbeBudget)
+		node, err := clients.getNode(probeCtx, nodeID)
+		stop()
+		if err == nil && node.NodeID == nodeID && node.Capabilities["kind:process"] {
+			load := readLocalNodeLoad(clients, node)
+			if load.Holding {
+				return fmt.Sprintf("this machine is busy (load %.2f, limit %.2f), so it starts when the load drops", *load.Average, load.Limit), "machine_busy"
+			}
+		}
+	}
+	if !jsonOutput {
+		return "reason not available", "reason_not_available"
+	}
+	const fallback = "waiting for a node to start it"
+	return fallback, fallback
+}
+
+// verifiedRunUnschedulableReason reads L1's unschedulable reason through the
+// existing /execution view and returns it only when the projection matches
+// this exact queued Run and its linked queued L1 Job.
+func verifiedRunUnschedulableReason(ctx context.Context, clients *apiClients, record contract.RunRecord) string {
+	if record.RunID == "" || record.Status != contract.RunQueued || record.L1JobID == "" {
+		return ""
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, statusProbeBudget)
+	defer cancel()
+	execution, err := clients.getRunExecution(probeCtx, record.RunID)
+	if err != nil {
+		return ""
+	}
+	return verifiedQueuedUnschedulableReason(record, execution)
+}
+
+func verifiedQueuedUnschedulableReason(run contract.RunRecord, execution l3.RunExecution) string {
+	if run.RunID == "" || run.Status != contract.RunQueued || run.L1JobID == "" {
+		return ""
+	}
+	if execution.RunID != run.RunID || execution.L1JobID != run.L1JobID {
+		return ""
+	}
+	if execution.Job == nil || execution.Job.JobID != execution.L1JobID || execution.Job.State != contract.JobQueued {
+		return ""
+	}
+	return execution.Job.UnschedulableReason
 }
