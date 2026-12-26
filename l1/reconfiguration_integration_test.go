@@ -870,6 +870,7 @@ func TestReconfigurationAbortRequiresDeadBoundNodeAndLeavesExplicitRestart(t *te
 		aborted.CurrentJob.DesiredState != contract.ServiceDesiredStopped || len(aborted.CurrentJob.LastFailure) == 0 {
 		t.Fatalf("aborted Computer = %#v", aborted)
 	}
+	assertHeldStoppedStartRefusal(t, h, aborted)
 	var retired int64
 	if err := h.store.db.QueryRow(`SELECT COUNT(*) FROM computer_job_projections
 		WHERE computer_id=? AND current=0 AND retired_ns IS NOT NULL`, computer.ComputerID).Scan(&retired); err != nil || retired != 1 {
@@ -958,8 +959,9 @@ func TestRemovalAcceptsAbortedComputerWithStoppedProjection(t *testing.T) {
 }
 
 func TestResetAndGrowAbortRemainRetryableAndFenceLateAcknowledgement(t *testing.T) {
-	for _, operation := range []string{"reset", "grow"} {
-		t.Run(operation, func(t *testing.T) {
+	for _, scenario := range []string{"reset", "grow/insufficient-disk", "grow/failure-budget"} {
+		t.Run(scenario, func(t *testing.T) {
+			operation, failure, _ := strings.Cut(scenario, "/")
 			h := newIntegrationHarnessWithOptions(t, StoreOptions{LeaseDuration: 3 * time.Second}, map[string]NodePolicy{
 				"computer-node": {Tags: []string{contract.StableNodeTagPrefix + "computer-node"}, MaxOneshotSlots: 1, MaxServiceSlots: 1},
 			})
@@ -1011,6 +1013,13 @@ func TestResetAndGrowAbortRemainRetryableAndFenceLateAcknowledgement(t *testing.
 					t.Fatalf("reset retry generation = %d err=%v", maximum, err)
 				}
 			} else {
+				if aborted.DesiredState != contract.ServiceDesiredRunning || aborted.CurrentJob.DesiredState != contract.ServiceDesiredRunning {
+					t.Fatalf("grow abort running intent = %#v", aborted)
+				}
+				if code := latchedFailureCode(t, h, aborted.CurrentJobID); code != contract.SpawnFailureReconfigurationAborted {
+					t.Fatalf("grow abort latch = %q", code)
+				}
+				assertHeldStoppedStartRefusal(t, h, aborted)
 				row, err := readComputerGrowByRevision(t.Context(), h.store.db, aborted.ComputerID, computer.IntentRevision)
 				if err != nil {
 					t.Fatal(err)
@@ -1026,12 +1035,47 @@ func TestResetAndGrowAbortRemainRetryableAndFenceLateAcknowledgement(t *testing.
 				if errorCode(err) != contract.ErrorIdempotencyConflict {
 					t.Fatalf("late grow acknowledgement error = %v", err)
 				}
+				// The Node returns and accepts a fresh grow on the held-stopped
+				// Computer. Neither grow failure path resumes its Job.
+				node = registerCapabilityNodeWithTags(t, h, node.NodeID, node.Capabilities, node.AuthoritativeTags)
 				retrying, _, err := h.store.BeginComputerGrow(t.Context(), aborted.ComputerID,
 					ComputerGrowRequest{ComputerMutationPrecondition: computerPrecondition(aborted, "operator"),
 						DiskBytes: aborted.DesiredDiskBytes + 2<<20, IdempotencyKey: "grow-after-abort"})
 				if err != nil || retrying.ReconfigurationPhase != ComputerReconfigurationGrowing {
 					t.Fatalf("grow retry = %#v err=%v", retrying, err)
 				}
+				directives, err := h.store.ListNodeComputerStorageGrowDirectives(t.Context(), "fabric-computer-node", node.NodeID, node.BootSessionID)
+				if err != nil || len(directives) != 1 || directives[0].OperationRevision != retrying.IntentRevision {
+					t.Fatalf("retry grow directives = %#v err=%v", directives, err)
+				}
+				directive := directives[0]
+				wantFailure := contract.SpawnFailureInsufficientDisk
+				if failure == "insufficient-disk" {
+					receipt := growReceiptFor(directive)
+					receipt.Kind, receipt.Applied, receipt.FailureCode = computerStorageGrowFailedKind, false, "insufficient_disk"
+					if _, err := h.store.AcknowledgeComputerStorageGrow(t.Context(), "fabric-computer-node", aborted.ComputerID,
+						ComputerStorageGrowAcknowledgementRequest{NodeID: node.NodeID, BootSessionID: node.BootSessionID,
+							IdempotencyKey: receipt.ReceiptID, Receipt: receipt}); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					wantFailure = contract.SpawnFailureComputerStorageOperationFailed
+					reporter := newFailureReporter(t, h, node, aborted.ComputerID, ComputerStorageOperationGrow,
+						directive.OperationRevision, ComputerStorageOperationPrepare, directive.OperationFence)
+					if exhausted := reporter.spend(h); exhausted.OperationStatus != "failed" {
+						t.Fatalf("retry grow exhausted = %#v", exhausted)
+					}
+				}
+				ended, err := h.store.GetComputer(t.Context(), aborted.ComputerID)
+				if err != nil || ended.LastGrowOperation == nil || ended.LastGrowOperation.Status != "failed" ||
+					ended.DesiredDiskBytes != aborted.DesiredDiskBytes || ended.IntentRevision != retrying.IntentRevision ||
+					ended.CurrentJob.DesiredState != contract.ServiceDesiredRunning {
+					t.Fatalf("failed retry grow = %#v err=%v", ended, err)
+				}
+				if code := latchedFailureCode(t, h, ended.CurrentJobID); code != wantFailure {
+					t.Fatalf("retry grow latch = %q, want %q", code, wantFailure)
+				}
+				assertHeldStoppedStartRefusal(t, h, ended)
 			}
 		})
 	}
