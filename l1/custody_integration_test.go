@@ -751,6 +751,11 @@ func TestCustodyImportFailureUsesStoredVerbAndReleasesName(t *testing.T) {
 func TestCustodyExportAndImportAbortWhenTheirDestinationNodeDies(t *testing.T) {
 	t.Run("export", func(t *testing.T) {
 		h, node, computer, backup, _ := publishedBackupForStorageCopy(t, 2)
+		computer, err := h.store.SetComputerDesiredState(t.Context(), computer.ComputerID,
+			computerDesiredRequest(computer, contract.ServiceDesiredRunning, "operator"))
+		if err != nil {
+			t.Fatal(err)
+		}
 		_, _ = beginCustodyExport(t, h, node, computer, backup, "abort-export")
 		current, err := testReads(h.store).GetComputer(t.Context(), computer.ComputerID)
 		if err != nil {
@@ -765,6 +770,11 @@ func TestCustodyExportAndImportAbortWhenTheirDestinationNodeDies(t *testing.T) {
 		if err != nil || aborted.ReconfigurationPhase != ComputerReconfigurationStable {
 			t.Fatalf("export abort = %#v err=%v", aborted, err)
 		}
+		if aborted.DesiredState != contract.ServiceDesiredRunning || aborted.CurrentJob.DesiredState != contract.ServiceDesiredRunning ||
+			aborted.CurrentJob.State != contract.JobStopped {
+			t.Fatalf("export abort running intent = %#v", aborted)
+		}
+		assertHeldStoppedStartRefusal(t, h, aborted)
 		var status, failureCode string
 		if err := h.store.db.QueryRow(`SELECT status, failure_code FROM computer_custody_exports
 			WHERE computer_id=?`, computer.ComputerID).Scan(&status, &failureCode); err != nil ||

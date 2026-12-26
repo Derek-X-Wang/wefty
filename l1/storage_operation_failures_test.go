@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -460,11 +461,23 @@ func TestStorageOperationFailureBudgetEndsResetBeforePublication(t *testing.T) {
 		if ended.DesiredState != contract.ServiceDesiredRunning {
 			t.Fatalf("ended running reset desired_state = %q", ended.DesiredState)
 		}
-		if _, _, err := h.store.RestartComputer(context.Background(), ended.ComputerID, ComputerRestartRequest{
-			ComputerMutationPrecondition: computerPrecondition(ended, "operator"), IdempotencyKey: "after-failed-reset"}); err != nil {
+		assertHeldStoppedStartRefusal(t, h, ended)
+		restarted, _, err := h.store.RestartComputer(context.Background(), ended.ComputerID, ComputerRestartRequest{
+			ComputerMutationPrecondition: computerPrecondition(ended, "operator"), IdempotencyKey: "after-failed-reset"})
+		if err != nil {
 			t.Fatal(err)
 		}
-		_, claim := startBackupComputer(t, h, node, ended)
+		assertUnchangedStart := func(computer Computer) {
+			t.Helper()
+			updated, err := h.store.SetComputerDesiredState(t.Context(), computer.ComputerID,
+				computerDesiredRequest(computer, contract.ServiceDesiredRunning, "operator"))
+			if err != nil || updated.IntentRevision != computer.IntentRevision || updated.CurrentJob.State != computer.CurrentJob.State {
+				t.Fatalf("idempotent start of %s = %#v err=%v", computer.CurrentJob.State, updated, err)
+			}
+		}
+		assertUnchangedStart(restarted)
+		running, claim := startBackupComputer(t, h, node, restarted)
+		assertUnchangedStart(running)
 		if claim.ComputerStorage == nil || claim.ComputerStorage.StorageGeneration != failed.OldGeneration ||
 			claim.ComputerStorage.IntentRevision <= failed.IntentRevision {
 			t.Fatalf("restart after failed reset at revision %d claims %#v", failed.IntentRevision, claim.ComputerStorage)
@@ -490,6 +503,60 @@ func TestStorageOperationFailureBudgetEndsResetBeforePublication(t *testing.T) {
 			t.Fatalf("reset after failed reset %#v = %#v", failed, next)
 		}
 	})
+}
+
+func assertHeldStoppedStartRefusal(t *testing.T, h *integrationHarness, computer Computer) {
+	t.Helper()
+	if computer.DesiredState != contract.ServiceDesiredRunning || computer.ReconfigurationPhase != ComputerReconfigurationStable ||
+		computer.IntentRevision != computer.AppliedRevision || computer.ReconfigurationRevision != nil ||
+		computer.CurrentJob.State != contract.JobStopped ||
+		computer.CurrentJob.ServiceJob == nil || computer.CurrentJob.NextRestartAt != nil {
+		t.Fatalf("expected an unscheduled stopped Computer = %#v", computer)
+	}
+	operator := h.client(fabric.Identity{NodeID: "operator", Tags: []string{DefaultClientPrincipalTag}})
+	path := "/v1/computers/" + computer.ComputerID
+	status, _, body := h.do(operator, http.MethodGet, path, nil)
+	var before Computer
+	if err := json.Unmarshal(body, &before); err != nil || status != http.StatusOK {
+		t.Fatalf("held Computer read = %d %s err=%v", status, body, err)
+	}
+	var startRefusal *contract.APIError
+	restartAllowed := false
+	for _, action := range before.AllowedActions {
+		if action.Verb == "start" {
+			startRefusal = action.RefusedBecause
+		}
+		if action.Verb == "restart" {
+			restartAllowed = action.RefusedBecause == nil
+		}
+	}
+	if startRefusal == nil || startRefusal.Code != contract.ErrorConflict || startRefusal.Details["required_operation"] != "restart" {
+		t.Fatalf("held Computer start action = %#v", startRefusal)
+	}
+	wantHint := fmt.Sprintf("Computer %q is held stopped; use wefty services restart %s --expect-current --idempotency-key KEY (POST /v1/computers/%s/restart)", computer.ComputerID, computer.ComputerID, computer.ComputerID)
+	if startRefusal.Message != wantHint {
+		t.Fatalf("held Computer start hint = %q, want %q", startRefusal.Message, wantHint)
+	}
+	if !restartAllowed {
+		t.Fatal("held Computer does not advertise restart")
+	}
+	status, headers, body := h.do(operator, http.MethodPut, path+"/desired-state",
+		computerDesiredRequest(computer, contract.ServiceDesiredRunning, "operator"))
+	var refusal contract.ErrorResponse
+	if err := json.Unmarshal(body, &refusal); err != nil || status != http.StatusConflict ||
+		refusal.Error.Code != startRefusal.Code || refusal.Error.Message != startRefusal.Message ||
+		refusal.Error.Details["required_operation"] != "restart" || headers.Get("Mutation-Applied") != "" {
+		t.Fatalf("held Computer start = %d %s err=%v", status, body, err)
+	}
+	after, err := h.store.GetComputer(t.Context(), computer.ComputerID)
+	if err != nil || after.IntentRevision != computer.IntentRevision || after.AppliedRevision != computer.AppliedRevision ||
+		after.DesiredState != computer.DesiredState || after.ReconfigurationPhase != computer.ReconfigurationPhase || after.ReconfigurationRevision != nil ||
+		after.StorageID != computer.StorageID || after.StorageGeneration != computer.StorageGeneration || after.DesiredDiskBytes != computer.DesiredDiskBytes ||
+		after.CurrentJobID != computer.CurrentJobID || after.CurrentJob.State != computer.CurrentJob.State || after.CurrentJob.ServiceJob == nil ||
+		after.CurrentJob.DesiredState != computer.CurrentJob.DesiredState || after.CurrentJob.CurrentAttemptID != computer.CurrentJob.CurrentAttemptID ||
+		after.CurrentJob.NextRestartAt != nil || string(after.CurrentJob.LastFailure) != string(computer.CurrentJob.LastFailure) {
+		t.Fatalf("refused start changed Computer = %#v err=%v", after, err)
+	}
 }
 
 // A reset that published but cannot delete its predecessor ends
@@ -1032,5 +1099,57 @@ func TestCleanupOwedResetOfARunningComputerStaysStopped(t *testing.T) {
 	if err := h.store.db.QueryRow(`SELECT desired_state FROM service_jobs WHERE job_id=?`, ended.CurrentJobID).Scan(&serviceDesired); err != nil ||
 		serviceDesired != string(contract.ServiceDesiredStopped) {
 		t.Fatalf("cleanup-owed reset service desired state = %q err=%v", serviceDesired, err)
+	}
+	assertHeldStoppedStartRefusal(t, h, ended)
+}
+
+func TestCleanupOwedResetOfFailedComputerRetainsTerminalAttempt(t *testing.T) {
+	ctx := t.Context()
+	h, node, computer := backupHarness(t, 2, nil)
+	computer, claim := startBackupComputer(t, h, node, computer)
+	exit := 137
+	if _, err := h.store.CompleteAttempt(ctx, "fabric-computer-node", claim.Job.JobID, claim.Lease.AttemptID,
+		CompletionRequest{FencingToken: claim.Lease.FencingToken, IdempotencyKey: "reset-after-oom",
+			RuntimeQuiescenceEvidence: RuntimeQuiescenceAttempt, Result: ProcessResult{ExitCode: &exit, OOM: true}}); err != nil {
+		t.Fatal(err)
+	}
+	failed, err := h.store.GetComputer(ctx, computer.ComputerID)
+	if err != nil || failed.DesiredState != contract.ServiceDesiredRunning || failed.CurrentJob.State != contract.JobFailed ||
+		failed.CurrentJob.CurrentAttemptID != claim.Lease.AttemptID {
+		t.Fatalf("failed Computer before reset = %#v err=%v", failed, err)
+	}
+	directive := beginStoppedReset(t, h, node, failed, "failed-computer-reset")
+	receipt := resetReceipt(directive)
+	published, err := h.store.AcknowledgeComputerStorageReset(ctx, "fabric-computer-node", computer.ComputerID,
+		ComputerStorageResetAcknowledgementRequest{NodeID: node.NodeID, BootSessionID: node.BootSessionID,
+			IdempotencyKey: receipt.ReceiptID, Receipt: receipt})
+	if err != nil || published.CurrentJob.State != contract.JobStopped || published.StorageGeneration != directive.NewGeneration ||
+		published.CurrentJob.CurrentAttemptID != claim.Lease.AttemptID {
+		t.Fatalf("published reset of failed Computer = %#v err=%v", published, err)
+	}
+	reporter := newFailureReporter(t, h, node, computer.ComputerID, ComputerStorageOperationReset,
+		directive.IntentRevision, ComputerStorageOperationRetire, directive.CleanupFence)
+	if exhausted := reporter.spend(h); exhausted.OperationStatus != "cleanup_owed" {
+		t.Fatalf("exhausted reset retirement = %#v", exhausted)
+	}
+	ended, err := h.store.GetComputer(ctx, computer.ComputerID)
+	if err != nil || ended.StorageGeneration != directive.NewGeneration || ended.CurrentJob.CurrentAttemptID != claim.Lease.AttemptID ||
+		ended.LastResetOperation == nil || ended.LastResetOperation.Status != "cleanup_owed" {
+		t.Fatalf("cleanup-owed reset of failed Computer = %#v err=%v", ended, err)
+	}
+	before, err := readAttemptAuthority(ctx, h.store.db, claim.Lease.AttemptID)
+	if err != nil || before.state != contract.AttemptFailed {
+		t.Fatalf("retained Attempt state = %q err=%v", before.state, err)
+	}
+	if live, err := attemptLeaseLive(ctx, h.clock.Now(), before); err != nil || live {
+		t.Fatalf("terminal Attempt lease live = %t err=%v", live, err)
+	}
+	assertHeldStoppedStartRefusal(t, h, ended)
+	after, err := readAttemptAuthority(ctx, h.store.db, claim.Lease.AttemptID)
+	if err != nil || after.state != before.state || after.currentAttempt != before.currentAttempt ||
+		after.fencingToken != before.fencingToken || after.authorityGeneration != before.authorityGeneration ||
+		!after.leaseExpires.Equal(before.leaseExpires) || after.leaseBootID != before.leaseBootID ||
+		after.leaseDeadlineNS != before.leaseDeadlineNS || !after.updatedAt.Equal(before.updatedAt) {
+		t.Fatalf("refused start changed retained Attempt authority: state=%q err=%v", after.state, err)
 	}
 }
