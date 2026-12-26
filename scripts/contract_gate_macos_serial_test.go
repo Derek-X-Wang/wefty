@@ -1,6 +1,7 @@
 package scripts
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -157,6 +158,158 @@ func TestContractGateMacOSSerialJob(t *testing.T) {
 		"MACOS_ACCEPTANCE_CMD_RESULT":  "${{ needs['macos-contract'].outputs['acceptance-cmd'] }}",
 		"MACOS_ACCEPTANCE_REST_RESULT": "${{ needs['macos-contract'].outputs['acceptance-rest'] }}",
 	})
+	// A leftover process ends the job with no segment results, as in job
+	// 160727963739. The required check must stay red with every other lane green.
+	leftover := exec.Command("bash", "-e", "-c", outer.Steps[0].Run)
+	for key := range outer.Steps[0].Env {
+		value := "success"
+		switch key {
+		case "MACOS_CONTRACT_RESULT":
+			value = "failure"
+		case "MACOS_RUNNER_RESULT", "MACOS_ACCEPTANCE_CMD_RESULT", "MACOS_ACCEPTANCE_REST_RESULT":
+			value = ""
+		}
+		leftover.Env = append(leftover.Env, key+"="+value)
+	}
+	if out, err := leftover.CombinedOutput(); err == nil {
+		t.Fatalf("leftover process left the required check green: %s", out)
+	}
+}
+
+// macOSProcessDriver runs the real classifier against synthetic kernel facts.
+// Each fact is a list of successive reads; the last one repeats.
+const macOSProcessDriver = `import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("processes", sys.argv[-1])
+processes = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(processes)
+with open(os.path.join(os.environ["FIXTURE_ROOT"], "kernel.json")) as source:
+    facts = json.load(source)
+
+class Kernel:
+    def read(self, pid, key):
+        if pid in (os.getpid(), os.getppid()):
+            return facts["segment"]
+        values = facts["processes"].get(str(pid), {}).get(key) or [None]
+        return values.pop(0) if len(values) > 1 else values[0]
+    def birth(self, pid):
+        value = self.read(pid, "birth")
+        return None if value is None else (value, 0)
+    def coalition(self, pid):
+        return self.read(pid, "coalition")
+    def path(self, pid):
+        return self.read(pid, "path")
+    def file(self, path):
+        info = {"resolved": path, "mode": 0o100755, "owner": 0, "flags": 0x80000}
+        info.update((facts["files"] or {}).get(path, {}))
+        return info["resolved"], info["mode"], info["owner"], info["flags"]
+
+processes.main(Kernel(), sys.stdin, sys.stdout, sys.stderr)
+`
+
+const (
+	macOSProcessStart = "Sat Dec 26 00:00:00 2026"
+	macOSProcessBirth = 1798243200 // macOSProcessStart in UTC
+	macOSSegment      = 7
+	macOSOther        = 9
+)
+
+type macOSProcess struct {
+	Birth     []int    `json:"birth"`
+	Coalition []int    `json:"coalition"`
+	Path      []string `json:"path"`
+}
+
+func macOSProcessAt(coalition int, path string) macOSProcess {
+	return macOSProcess{Birth: []int{macOSProcessBirth}, Coalition: []int{coalition}, Path: []string{path}}
+}
+
+func writeMacOSProcessFixture(t *testing.T, root string, segment any, processes map[string]macOSProcess, files map[string]any) (python, driver string) {
+	t.Helper()
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatalf("the macOS process rule needs python3: %v", err)
+	}
+	payload, err := json.Marshal(map[string]any{"segment": segment, "processes": processes, "files": files})
+	if err != nil {
+		t.Fatal(err)
+	}
+	driver = filepath.Join(root, "driver.py")
+	for path, data := range map[string][]byte{driver: []byte(macOSProcessDriver), filepath.Join(root, "kernel.json"): payload} {
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return python, driver
+}
+
+func TestContractGateMacOSProcessRule(t *testing.T) {
+	const (
+		service   = "/System/Library/PrivateFrameworks/MapsSync.framework/mapssyncd"
+		simulator = "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/XPCServices/SimulatorTrampoline.xpc/Contents/MacOS/SimulatorTrampoline"
+	)
+	apple := macOSProcessAt(macOSOther, service)
+	reused, restarted, moved, unreadable, unnamed := apple, apple, apple, apple, apple
+	reused.Birth = []int{macOSProcessBirth + 1}
+	restarted.Birth = []int{macOSProcessBirth, macOSProcessBirth + 1}
+	moved.Coalition = []int{macOSOther, macOSSegment}
+	unreadable.Coalition = nil
+	unnamed.Path = nil
+	for _, test := range []struct {
+		name    string
+		process macOSProcess
+		file    map[string]any
+		want    string // empty when the process is proven harmless
+	}{
+		{name: "launchd service", process: apple},
+		{name: "libexec service", process: macOSProcessAt(macOSOther, "/usr/libexec/tipsd")},
+		{name: "launchd ssh-agent", process: macOSProcessAt(macOSOther, "/usr/bin/ssh-agent")},
+		{name: "simulator service", process: macOSProcessAt(macOSOther, simulator), file: map[string]any{"flags": 0}},
+		// Session, parent and command name do not matter: a detached helper
+		// that outlived its parent still belongs to the segment.
+		{name: "service binary from a test", process: macOSProcessAt(macOSSegment, service), want: "segment-owned"},
+		{name: "ssh-agent from a test", process: macOSProcessAt(macOSSegment, "/usr/bin/ssh-agent"), want: "segment-owned"},
+		{name: "detached helper", process: macOSProcessAt(macOSSegment, "/private/tmp/wefty-ci.x/tmp/helper"), want: "segment-owned"},
+		{name: "wefty job under launchd", process: macOSProcessAt(macOSOther, "/private/tmp/wefty-ci.x/wefty-agent"), want: "not-apple-service"},
+		{name: "Apple-like name", process: macOSProcessAt(macOSOther, "/private/tmp/com.apple.mapssyncd"), want: "not-apple-service"},
+		{name: "general tool", process: macOSProcessAt(macOSOther, "/bin/sleep"), want: "not-apple-service"},
+		{name: "other usr/bin tool", process: macOSProcessAt(macOSOther, "/usr/bin/ssh"), want: "not-apple-service"},
+		{name: "path prefix lookalike", process: macOSProcessAt(macOSOther, "/usr/libexec-wefty/tipsd"), want: "not-apple-service"},
+		{name: "other simulator file", process: macOSProcessAt(macOSOther, simulator+"-helper"), want: "not-apple-service"},
+		{name: "symlink", process: apple, file: map[string]any{"resolved": "/private/tmp/helper"}, want: "not-apple-service"},
+		{name: "not root-owned", process: apple, file: map[string]any{"owner": 501}, want: "not-apple-service"},
+		{name: "writable", process: apple, file: map[string]any{"mode": 0o100775}, want: "not-apple-service"},
+		{name: "unprotected system file", process: apple, file: map[string]any{"flags": 0}, want: "not-apple-service"},
+		{name: "PID reused before the check", process: reused, want: "pid-reused"},
+		{name: "PID reused during the check", process: restarted, want: "changed"},
+		{name: "coalition changed", process: moved, want: "changed"},
+		{name: "unreadable coalition", process: unreadable, want: "unreadable"},
+		{name: "unreadable path", process: unnamed, want: "unreadable"},
+		{name: "already gone", process: macOSProcess{}, want: "unreadable"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			files := map[string]any{}
+			if test.file != nil {
+				files[test.process.Path[0]] = test.file
+			}
+			python, driver := writeMacOSProcessFixture(t, root, macOSSegment, map[string]macOSProcess{"200": test.process}, files)
+			// The reported command is untrusted; only kernel facts may decide.
+			line := "200 " + macOSProcessStart + " /usr/libexec/claimed name"
+			cmd := exec.Command(python, "-I", "-S", "-B", driver, "contract-gate-macos-processes.py")
+			cmd.Env = append(os.Environ(), "FIXTURE_ROOT="+root, "TZ=UTC")
+			cmd.Stdin = strings.NewReader(line + "\n")
+			var stderr strings.Builder
+			cmd.Stderr = &stderr
+			out, err := cmd.Output()
+			want := ""
+			if test.want != "" {
+				want = line + " [" + test.want + "]\n"
+			}
+			if err != nil || string(out) != want {
+				t.Fatalf("got %q, want %q: %v\n%s", out, want, err, stderr.String())
+			}
+		})
+	}
 }
 
 // Exercise the real wrapper with fake Go and process inventory, without any
@@ -171,7 +324,14 @@ func TestContractGateMacOSSegmentIsolation(t *testing.T) {
 	if err := os.Mkdir(bin, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// 200 is a helper the test left behind; 300 is a service launchd started.
+	python, driver := writeMacOSProcessFixture(t, root, macOSSegment, map[string]macOSProcess{
+		"200": macOSProcessAt(macOSSegment, "/usr/libexec/tipsd"),
+		"300": macOSProcessAt(macOSOther, "/usr/libexec/tipsd"),
+	}, nil)
 	for name, stub := range map[string]string{
+		"python3": `test "$CLASSIFIER_FAILS" = false || exit 1
+exec "$REAL_PYTHON" -I -S -B "$DRIVER" "$@"`,
 		"git": `case "$*" in
   'rev-parse HEAD') echo candidate ;;
   'status --porcelain --untracked-files=all --ignored') ;;
@@ -184,7 +344,8 @@ esac`,
 esac`,
 		"ps": `printf '%s Mon Dec 26 00:00:00 2026 ps\n' "$$"
 printf '100 Mon Dec 26 00:00:00 2026 runner\n'
-if [ -e "$FIXTURE_ROOT/leak" ]; then printf '200 Mon Dec 26 00:00:00 2026 leaked-helper\n'; fi`,
+if [ -e "$FIXTURE_ROOT/leak" ]; then printf '200 %s leaked-helper\n' "$PROCESS_START"; fi
+if [ -e "$FIXTURE_ROOT/service" ]; then printf '300 %s /usr/libexec/tipsd\n' "$PROCESS_START"; fi`,
 		"sleep":  `exit 0`,
 		"mktemp": `exec /usr/bin/mktemp -d "$FIXTURE_ROOT/segment.XXXXXX"`,
 	} {
@@ -205,11 +366,17 @@ test "$GOPATH" = "$FIXTURE_ROOT/GOPATH" && test "$GOENV" = "$FIXTURE_ROOT/GOENV"
 test -s "$FIXTURE_ROOT/cache-log"
 printf '%s\n' "$HOME" "$TMPDIR" >> "$FIXTURE_ROOT/observed"
 touch "$HOME/stale" "$TMPDIR/stale"
-if [ "$LEAK" = true ]; then touch "$FIXTURE_ROOT/leak"; fi
+for process in $NEW_PROCESSES; do touch "$FIXTURE_ROOT/$process"; done
 exit "$TEST_EXIT"
 `
-	run := func(status int, setupFails, leak, wantStepSuccess bool, wantOutput string) {
+	classifierFails := false
+	run := func(status int, setupFails bool, newProcesses string, wantStepSuccess bool, wantOutput string) {
 		t.Helper()
+		for _, name := range []string{"leak", "service"} {
+			if err := os.Remove(filepath.Join(root, name)); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+		}
 		if err := os.WriteFile(output, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -220,7 +387,9 @@ exit "$TEST_EXIT"
 			"WEFTY_EXEC_TEMP_ROOT=",
 			"FIXTURE_ROOT="+root, "GITHUB_WORKSPACE="+root, "GITHUB_SHA=candidate", "GITHUB_OUTPUT="+output,
 			"GITHUB_ACTIONS=true", "RUNNER_ENVIRONMENT=github-hosted", "RUNNER_OS=macOS",
-			"SETUP_FAILS="+fmt.Sprint(setupFails), "LEAK="+fmt.Sprint(leak), "TEST_EXIT="+fmt.Sprint(status))
+			"SETUP_FAILS="+fmt.Sprint(setupFails), "NEW_PROCESSES="+newProcesses, "TEST_EXIT="+fmt.Sprint(status),
+			"REAL_PYTHON="+python, "DRIVER="+driver, "CLASSIFIER_FAILS="+fmt.Sprint(classifierFails),
+			"PROCESS_START="+macOSProcessStart, "TZ=UTC")
 		out, err := cmd.CombinedOutput()
 		if (err == nil) != wantStepSuccess {
 			t.Fatalf("wrapper step error=%v output=%s", err, out)
@@ -230,8 +399,10 @@ exit "$TEST_EXIT"
 			t.Fatalf("wrapper output=%q, want %q: %v\n%s", data, wantOutput, err, out)
 		}
 	}
-	run(1, false, false, true, "result=failure\n")
-	run(0, false, false, true, "result=success\n")
+	// An ordinary test failure is recorded and lets the next segment run, also
+	// when macOS started a service of its own meanwhile.
+	run(1, false, "service", true, "result=failure\n")
+	run(0, false, "", true, "result=success\n")
 	data, err := os.ReadFile(observation)
 	if err != nil {
 		t.Fatal(err)
@@ -248,9 +419,17 @@ exit "$TEST_EXIT"
 	if log, err := os.ReadFile(filepath.Join(root, "cache-log")); err != nil || string(log) != "expired\nexpired\n" {
 		t.Fatalf("each segment must expire cached Go test results: %q, %v", log, err)
 	}
-	run(0, true, false, false, "")
+	run(0, true, "", false, "")
 	if after, err := os.ReadFile(observation); err != nil || string(after) != string(data) {
 		t.Fatal("test command ran despite setup failure")
 	}
-	run(0, false, true, false, "")
+	run(0, false, "service", true, "result=success\n")
+	// A leftover helper fails the step and records no result, whatever the
+	// tests returned and whatever else macOS started.
+	run(0, false, "leak", false, "")
+	run(0, false, "leak service", false, "")
+	run(1, false, "leak", false, "")
+	// Without a verdict every new process counts.
+	classifierFails = true
+	run(0, false, "service", false, "")
 }

@@ -45,7 +45,11 @@ done
 # Compare this account's processes by PID/start time, including helpers that
 # scrub their environment or leave the original process group. Unknown new
 # processes are an infrastructure failure; never kill them by name or PID.
+# macOS also starts its own services meanwhile. The classifier drops only those
+# proven to be outside this segment; if it fails, every new process counts.
 runner_user=$(id -un)
+classifier=$(cd "$(dirname "$0")" && pwd -P)/contract-gate-macos-processes.py
+test -f "$classifier"
 snapshot() {
   LC_ALL=C ps -x -U "$runner_user" -o pid= -o lstart= -o comm= > "$root/processes.raw" &
   local ps_pid=$!
@@ -61,7 +65,10 @@ status=0
 # alive, leave its sandbox intact for hosted job teardown and stop the gate.
 for attempt in 1 2 3 4 5 6; do
   snapshot "$root/after"
-  LC_ALL=C comm -13 "$root/before" "$root/after" > "$root/remaining"
+  LC_ALL=C comm -13 "$root/before" "$root/after" > "$root/new"
+  if ! python3 -I -S -B "$classifier" < "$root/new" > "$root/remaining"; then
+    cp "$root/new" "$root/remaining"
+  fi
   if [ ! -s "$root/remaining" ]; then
     break
   fi
