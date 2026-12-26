@@ -34,24 +34,10 @@ const linuxRootFaultBound = 90 * time.Second
 // restoration could never even start its FIFO write, and the helper units would
 // stay down for every later test in this sequential lane.
 func requestLinuxRootFault(ctx context.Context, fifo, directory, action string) error {
-	done := filepath.Join(directory, action+".done")
-	failure := filepath.Join(directory, action+".failed")
-	_ = os.Remove(done)
-	_ = os.Remove(failure)
-	command := exec.CommandContext(ctx, "sh", "-c", `printf '%s\n' "$1" > "$2"`, "wefty-fault", action, fifo)
-	if output, err := command.CombinedOutput(); err != nil {
-		return fmt.Errorf("trigger fault %s: %w\n%s", action, err, output)
-	}
-	for ctx.Err() == nil {
-		if _, err := os.Stat(done); err == nil {
-			return nil
-		}
-		if payload, err := os.ReadFile(failure); err == nil {
-			return fmt.Errorf("root assertion %s failed: %s", action, payload)
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return fmt.Errorf("fault %s did not complete", action)
+	return requestLinuxRootFaultWithSubmit(ctx, directory, action, func() ([]byte, error) {
+		command := exec.CommandContext(ctx, "sh", "-c", `printf '%s\n' "$1" > "$2"`, "wefty-fault", action, fifo)
+		return command.CombinedOutput()
+	})
 }
 
 // claimPairFaultSupervisor is the lane's root fault channel, resolved once in
