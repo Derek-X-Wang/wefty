@@ -252,7 +252,7 @@ func (w *failingExecNoticeWriter) Write([]byte) (int, error) {
 }
 
 func TestExecCapturedDependencyLinkNotice(t *testing.T) {
-	const advisory = "wefty: captured node_modules symlink points outside the repository; its target is not included in the run snapshot. Install dependencies inside the command, for example: wefty exec -- sh -c 'npm ci && npm test'.\n"
+	const advisory = "wefty: captured node_modules symlink has a relative target outside the repository; the target was not carried by this snapshot.\n"
 	for _, tc := range []struct {
 		name, target, nestedTarget                                    string
 		absolute, ignored, ignoredLink, mutate, cancelled, writeFails bool
@@ -261,8 +261,10 @@ func TestExecCapturedDependencyLinkNotice(t *testing.T) {
 		{name: "in-tree", target: "deps"},
 		{name: "in-tree absolute", target: "deps", absolute: true},
 		{name: "external relative", target: "../outside", want: true},
-		{name: "absolute sibling sharing root prefix", target: "-sibling", absolute: true, want: true},
-		{name: "external absolute sibling", target: "../outside", absolute: true, want: true},
+		{name: "absolute sibling sharing root prefix", target: "-sibling", absolute: true},
+		{name: "external absolute sibling", target: "../outside", absolute: true},
+		{name: "absolute through parent alias", target: "alias", absolute: true},
+		{name: "absolute alternate case spelling", target: "case-alias", absolute: true},
 		{name: "dangling external", target: "../missing", want: true},
 		{name: "dangling internal", target: "missing"},
 		{name: "ambiguous traversal", target: "deps/../../outside"},
@@ -295,9 +297,18 @@ func TestExecCapturedDependencyLinkNotice(t *testing.T) {
 			if tc.target != "" {
 				target := tc.target
 				if tc.absolute {
-					if target == "-sibling" {
+					switch target {
+					case "-sibling":
 						target = root + target
-					} else {
+					case "alias":
+						alias := filepath.Join(t.TempDir(), "parent-alias")
+						if err := os.Symlink(filepath.Dir(root), alias); err != nil {
+							t.Fatal(err)
+						}
+						target = filepath.Join(alias, filepath.Base(root), "deps")
+					case "case-alias":
+						target = filepath.Join(strings.ToUpper(root), "deps")
+					default:
 						target = filepath.Join(root, target)
 					}
 				} else if target == "../outside" {
@@ -347,6 +358,9 @@ func TestExecCapturedDependencyLinkNotice(t *testing.T) {
 			shown := writeExecIgnoredDependencyNotice(ctx, output, &capture)
 			if shown != (tc.want || tc.ignoredLink) || strings.Count(stderr.String(), advisory) != boolInt(tc.want) {
 				t.Fatalf("shown=%v want=%v stderr=%q", shown, tc.want, stderr.String())
+			}
+			if !tc.ignored && !tc.ignoredLink && tc.want && stderr.String() != advisory {
+				t.Fatalf("unexpected symlink advice: %q", stderr.String())
 			}
 			if (tc.ignored || tc.ignoredLink) != strings.Contains(stderr.String(), "ignored dependency folders") {
 				t.Fatalf("ignored notice changed: %q", stderr.String())

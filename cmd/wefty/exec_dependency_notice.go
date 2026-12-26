@@ -26,7 +26,7 @@ func writeExecIgnoredDependencyNotice(caller context.Context, stderr io.Writer, 
 	linked, external := capturedExecDependencyLinks(ctx, capture, folders)
 	shown := writeExecIgnoredFoldersNotice(ctx, stderr, capture, folders, linked)
 	if external && ctx.Err() == nil {
-		if _, err := fmt.Fprintln(stderr, "wefty: captured node_modules symlink points outside the repository; its target is not included in the run snapshot. Install dependencies inside the command, for example: wefty exec -- sh -c 'npm ci && npm test'."); err == nil {
+		if _, err := fmt.Fprintln(stderr, "wefty: captured node_modules symlink has a relative target outside the repository; the target was not carried by this snapshot."); err == nil {
 			if !slices.Contains(capture.noticedDependencies, "node_modules") {
 				capture.noticedDependencies = append(capture.noticedDependencies, "node_modules")
 			}
@@ -56,26 +56,24 @@ func capturedExecDependencyLinks(ctx context.Context, capture *execCapture, fold
 		}
 		linked = append(linked, path)
 		target, err := execGit(ctx, capture.Storage, private, nil, "cat-file", "blob", fields[2])
-		if err == nil && ctx.Err() == nil && execDependencyTargetOutside(capture.localRoot, filepath.FromSlash(path), target) {
+		if err == nil && ctx.Err() == nil && execDependencyTargetOutside(filepath.FromSlash(path), target) {
 			external = true
 		}
 	}
 	return linked, external
 }
 
-// Only lexical escapes are evidence that the snapshot cannot carry a target.
-// A parent traversal after a named component could traverse a symlink, so
-// leave such targets alone. Never resolve or inspect the external target.
-func execDependencyTargetOutside(root, link, target string) bool {
-	if target == "" || strings.ContainsRune(target, 0) {
-		return false
-	}
-	volume := filepath.VolumeName(target)
-	if volume != "" && !filepath.IsAbs(target) {
+// Classify only relative escapes from the link's location in the frozen tree.
+// Absolute paths may refer to the same location via a parent alias or a
+// different spelling, so their availability is left to the run environment.
+// A parent traversal after a named component could traverse a symlink; leave
+// such targets alone too. Never resolve or inspect the target.
+func execDependencyTargetOutside(link, target string) bool {
+	if target == "" || strings.ContainsRune(target, 0) || filepath.IsAbs(target) || filepath.VolumeName(target) != "" || os.IsPathSeparator(target[0]) {
 		return false
 	}
 	named := false
-	for _, component := range strings.Split(filepath.ToSlash(strings.TrimPrefix(target, volume)), "/") {
+	for _, component := range strings.Split(filepath.ToSlash(target), "/") {
 		switch component {
 		case "", ".":
 		case "..":
@@ -86,15 +84,8 @@ func execDependencyTargetOutside(root, link, target string) bool {
 			named = true
 		}
 	}
-	if !filepath.IsAbs(target) {
-		// A rooted but volume-relative path is ambiguous on Windows.
-		if os.IsPathSeparator(target[0]) {
-			return false
-		}
-		target = filepath.Join(root, filepath.Dir(link), target)
-	}
-	rel, err := filepath.Rel(root, target)
-	return err == nil && (rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+	rel := filepath.Join(filepath.Dir(link), target)
+	return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func writeExecIgnoredFoldersNotice(ctx context.Context, stderr io.Writer, capture *execCapture, folders, linked []string) bool {

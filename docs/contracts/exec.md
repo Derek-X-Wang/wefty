@@ -77,7 +77,7 @@ waits of one and two seconds; if all change, exec submits nothing and reports
 retryable `conflict` (exit 5). The run does not read the source checkout after
 submission.
 
-## Ignored dependency folders
+## Dependency notices
 
 Git-ignored dependency folders are not captured. Before submission, exec checks
 for existing `node_modules` and `.venv` folders at the checkout root and in the
@@ -93,6 +93,24 @@ Prepare dependencies inside the command with an explicit shell, for example
 `wefty exec -- sh -c 'npm ci && npm test'` for Node.js, or
 `wefty exec -- sh -c 'uv sync && uv run pytest'` for Python. The selected Node
 must have the required package manager installed. Ignored folders are not copied.
+
+Separately, exec checks captured `node_modules` symlinks at those same two
+locations. If the frozen link has a relative target that lexically escapes the
+captured repository, exec prints one stderr advisory about the omitted target:
+
+```text
+wefty: captured node_modules symlink has a relative target outside the repository; the target was not carried by this snapshot.
+```
+
+Absolute targets and ambiguous relative traversals are left unclassified.
+Absolute path spellings may refer to a location through aliases or different
+case. Target availability depends on the receiving environment. Exec reads the
+frozen link blob without resolving or inspecting the target, copying its data,
+or disclosing its path. The symlink advisory gives no installation or cleanup
+instructions. Both notices are best effort and limited to native exec before
+submission, including bundled captures. In plain and JSON modes they stay on
+stderr and do not change stdout, submission, or exit codes. A successfully
+written dependency notice suppresses subsequent failure hints for that kind.
 
 ## Cross-node capture transport
 
@@ -620,7 +638,7 @@ removed merely because watching ended.
 
 `--json` writes NDJSON to stdout with one event per line. Command stderr also
 travels in stdout JSON; CLI diagnostics, queued notices, and retention warnings
-stay on stderr, including the exit-127 PATH hint and ignored-dependency hints. The event
+stay on stderr, including the exit-127 PATH hint and both dependency notices. The event
 discriminator is `type`:
 
 | Type | Fields |
