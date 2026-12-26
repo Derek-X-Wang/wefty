@@ -44,7 +44,7 @@ func computerDesiredDecision(ctx context.Context, tx readModel, computer Compute
 		computer.CurrentJob.ServiceJob != nil && computer.CurrentJob.NextRestartAt == nil {
 		return false, protocolErrorWithDetails(contract.ErrorConflict, map[string]any{
 			"computer_id": computerID, "required_operation": "restart",
-		}, "Computer %q is held stopped; use wefty services restart %s --idempotency-key KEY (POST /v1/computers/%s/restart)", computerID, computerID, computerID)
+		}, "Computer %q is held stopped; use wefty services restart %s --expect-current --idempotency-key KEY (POST /v1/computers/%s/restart)", computerID, computerID, computerID)
 	}
 	return backupStopWins, nil
 }

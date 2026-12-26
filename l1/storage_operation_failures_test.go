@@ -533,6 +533,10 @@ func assertHeldStoppedStartRefusal(t *testing.T, h *integrationHarness, computer
 	if startRefusal == nil || startRefusal.Code != contract.ErrorConflict || startRefusal.Details["required_operation"] != "restart" {
 		t.Fatalf("held Computer start action = %#v", startRefusal)
 	}
+	wantHint := fmt.Sprintf("Computer %q is held stopped; use wefty services restart %s --expect-current --idempotency-key KEY (POST /v1/computers/%s/restart)", computer.ComputerID, computer.ComputerID, computer.ComputerID)
+	if startRefusal.Message != wantHint {
+		t.Fatalf("held Computer start hint = %q, want %q", startRefusal.Message, wantHint)
+	}
 	if !restartAllowed {
 		t.Fatal("held Computer does not advertise restart")
 	}
