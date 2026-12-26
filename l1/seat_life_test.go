@@ -3,8 +3,6 @@ package l1
 import (
 	"testing"
 	"time"
-
-	"github.com/Derek-X-Wang/wefty/contract"
 )
 
 func TestSeatLifeExpiresAndRetainsRoomUntilCleanup(t *testing.T) {
@@ -231,7 +229,7 @@ func TestSeatOwnerCommandsEndLiveSeatsAndReturnSummary(t *testing.T) {
 			if _, err := f.store.CreateSeatCall(t.Context(), "cli", SeatCallInput{SeatID: id, NodeID: f.node.NodeID, Harness: "test", Folder: "/workspace", Form: "any", Network: "none"}); err != nil {
 				t.Fatal(err)
 			}
-			claim := reviewLiveSeat(t, f, 1)
+			reviewLiveSeat(t, f, 1)
 			before, err := f.store.GetComputer(t.Context(), f.computer.ComputerID)
 			if err != nil {
 				t.Fatal(err)
@@ -289,25 +287,6 @@ func TestSeatOwnerCommandsEndLiveSeatsAndReturnSummary(t *testing.T) {
 			durable, err := f.store.GetComputer(t.Context(), before.ComputerID)
 			if err != nil || len(durable.EndedSeats) != 1 || durable.EndedSeats[0] != reply.EndedSeats[0] {
 				t.Fatalf("summary lost on restart: %+v %v", durable.EndedSeats, err)
-			}
-			if verb == "restart" {
-				exit := 0
-				if _, err := f.store.CompleteAttempt(t.Context(), "fabric-computer-node", claim.Job.JobID, claim.Lease.AttemptID,
-					CompletionRequest{FencingToken: claim.Lease.FencingToken, IdempotencyKey: "owner-restart-quiesced",
-						RuntimeQuiescenceEvidence: RuntimeQuiescenceComputerAttemptAbsent, Result: ProcessResult{ExitCode: &exit}}); err != nil {
-					t.Fatal(err)
-				}
-				quiesced, err := f.store.GetComputer(t.Context(), before.ComputerID)
-				if err != nil || quiesced.CurrentJob.State != contract.JobStopped || quiesced.CurrentJob.DesiredState != contract.ServiceDesiredRunning ||
-					quiesced.CurrentJob.NextRestartAt != nil || quiesced.IntentRevision != durable.IntentRevision ||
-					quiesced.AppliedRevision != quiesced.IntentRevision || len(quiesced.CurrentJob.LastFailure) != 0 {
-					t.Fatalf("Seat restart quiescence = %#v err=%v", quiesced, err)
-				}
-				unchanged, err := f.store.SetComputerDesiredState(t.Context(), quiesced.ComputerID,
-					computerDesiredRequest(quiesced, contract.ServiceDesiredRunning, "owner"))
-				if err != nil || unchanged.IntentRevision != quiesced.IntentRevision || unchanged.CurrentJob.State != quiesced.CurrentJob.State {
-					t.Fatalf("start after accepted Seat restart = %#v err=%v", unchanged, err)
-				}
 			}
 		})
 	}

@@ -507,6 +507,12 @@ func TestStorageOperationFailureBudgetEndsResetBeforePublication(t *testing.T) {
 
 func assertHeldStoppedStartRefusal(t *testing.T, h *integrationHarness, computer Computer) {
 	t.Helper()
+	if computer.DesiredState != contract.ServiceDesiredRunning || computer.ReconfigurationPhase != ComputerReconfigurationStable ||
+		computer.IntentRevision != computer.AppliedRevision || computer.ReconfigurationRevision != nil ||
+		computer.CurrentJob.State != contract.JobStopped || computer.CurrentJob.CurrentAttemptID != "" ||
+		computer.CurrentJob.ServiceJob == nil || computer.CurrentJob.NextRestartAt != nil {
+		t.Fatalf("expected a detached, unscheduled stopped Computer = %#v", computer)
+	}
 	operator := h.client(fabric.Identity{NodeID: "operator", Tags: []string{DefaultClientPrincipalTag}})
 	path := "/v1/computers/" + computer.ComputerID
 	status, _, body := h.do(operator, http.MethodGet, path, nil)
@@ -540,8 +546,11 @@ func assertHeldStoppedStartRefusal(t *testing.T, h *integrationHarness, computer
 	}
 	after, err := h.store.GetComputer(t.Context(), computer.ComputerID)
 	if err != nil || after.IntentRevision != computer.IntentRevision || after.AppliedRevision != computer.AppliedRevision ||
-		after.DesiredState != computer.DesiredState || after.CurrentJob.State != computer.CurrentJob.State ||
-		after.CurrentJob.DesiredState != computer.CurrentJob.DesiredState || after.CurrentJob.CurrentAttemptID != computer.CurrentJob.CurrentAttemptID {
+		after.DesiredState != computer.DesiredState || after.ReconfigurationPhase != computer.ReconfigurationPhase || after.ReconfigurationRevision != nil ||
+		after.StorageID != computer.StorageID || after.StorageGeneration != computer.StorageGeneration || after.DesiredDiskBytes != computer.DesiredDiskBytes ||
+		after.CurrentJobID != computer.CurrentJobID || after.CurrentJob.State != computer.CurrentJob.State || after.CurrentJob.ServiceJob == nil ||
+		after.CurrentJob.DesiredState != computer.CurrentJob.DesiredState || after.CurrentJob.CurrentAttemptID != computer.CurrentJob.CurrentAttemptID ||
+		after.CurrentJob.NextRestartAt != nil || string(after.CurrentJob.LastFailure) != string(computer.CurrentJob.LastFailure) {
 		t.Fatalf("refused start changed Computer = %#v err=%v", after, err)
 	}
 }
