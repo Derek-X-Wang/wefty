@@ -250,3 +250,133 @@ func (w *failingExecNoticeWriter) Write([]byte) (int, error) {
 	w.calls++
 	return 0, os.ErrPermission
 }
+
+func TestExecCapturedDependencyLinkNotice(t *testing.T) {
+	const advisory = "wefty: captured node_modules symlink has a relative target outside the repository; the target was not carried by this snapshot.\n"
+	for _, tc := range []struct {
+		name, target, nestedTarget                                    string
+		absolute, ignored, ignoredLink, mutate, cancelled, writeFails bool
+		want                                                          bool
+	}{
+		{name: "in-tree", target: "deps"},
+		{name: "in-tree absolute", target: "deps", absolute: true},
+		{name: "external relative", target: "../outside", want: true},
+		{name: "absolute sibling sharing root prefix", target: "-sibling", absolute: true},
+		{name: "external absolute sibling", target: "../outside", absolute: true},
+		{name: "absolute through parent alias", target: "alias", absolute: true},
+		{name: "absolute alternate case spelling", target: "case-alias", absolute: true},
+		{name: "dangling external", target: "../missing", want: true},
+		{name: "dangling internal", target: "missing"},
+		{name: "ambiguous traversal", target: "deps/../../outside"},
+		{name: "nested in-tree", nestedTarget: "../deps"},
+		{name: "nested escape", nestedTarget: "../../outside", want: true},
+		{name: "deduplicate root and nested", target: "../outside", nestedTarget: "../../outside", want: true},
+		{name: "frozen external survives live replacement", target: "../outside", mutate: true, want: true},
+		{name: "frozen internal survives live replacement", target: "deps", mutate: true},
+		{name: "ignored ordinary folder alongside external link", nestedTarget: "../../outside", ignored: true, want: true},
+		{name: "ignored in-tree link retains ignored notice", target: "deps", ignoredLink: true, want: false},
+		{name: "cancelled", target: "../outside", cancelled: true},
+		{name: "failed stderr", target: "../outside", writeFails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			execTestStorageRoot(t)
+			repo := execTestRepo(t)
+			root, err := filepath.EvalSymlinks(repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeExecFile(t, filepath.Join(root, "deps/placeholder"), "synthetic")
+			writeExecFile(t, filepath.Join(root, "sub/placeholder"), "synthetic")
+			if tc.ignoredLink {
+				writeExecFile(t, filepath.Join(root, ".gitignore"), "/node_modules\n")
+			}
+			if tc.ignored {
+				writeExecFile(t, filepath.Join(root, ".gitignore"), "/node_modules/\n")
+				writeExecFile(t, filepath.Join(root, "node_modules/placeholder"), "synthetic")
+			}
+			if tc.target != "" {
+				target := tc.target
+				if tc.absolute {
+					switch target {
+					case "-sibling":
+						target = root + target
+					case "alias":
+						alias := filepath.Join(t.TempDir(), "parent-alias")
+						if err := os.Symlink(filepath.Dir(root), alias); err != nil {
+							t.Fatal(err)
+						}
+						target = filepath.Join(alias, filepath.Base(root), "deps")
+					case "case-alias":
+						target = filepath.Join(strings.ToUpper(root), "deps")
+					default:
+						target = filepath.Join(root, target)
+					}
+				} else if target == "../outside" {
+					outside := t.TempDir()
+					target, err = filepath.Rel(root, outside)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Symlink(target, filepath.Join(root, "node_modules")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.nestedTarget != "" {
+				if err := os.Symlink(tc.nestedTarget, filepath.Join(root, "sub/node_modules")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			capture, err := captureExec(t.Context(), filepath.Join(root, "sub"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = cleanupExecStorage(capture.Storage) })
+			if tc.mutate {
+				path := filepath.Join(root, "node_modules")
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				target := "../outside"
+				if tc.want {
+					target = "deps"
+				}
+				if err := os.Symlink(target, path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancelled {
+				cancel()
+			}
+			var stderr bytes.Buffer
+			var output io.Writer = &stderr
+			if tc.writeFails {
+				output = &failingExecNoticeWriter{}
+			}
+			shown := writeExecIgnoredDependencyNotice(ctx, output, &capture)
+			if shown != (tc.want || tc.ignoredLink) || strings.Count(stderr.String(), advisory) != boolInt(tc.want) {
+				t.Fatalf("shown=%v want=%v stderr=%q", shown, tc.want, stderr.String())
+			}
+			if !tc.ignored && !tc.ignoredLink && tc.want && stderr.String() != advisory {
+				t.Fatalf("unexpected symlink advice: %q", stderr.String())
+			}
+			if (tc.ignored || tc.ignoredLink) != strings.Contains(stderr.String(), "ignored dependency folders") {
+				t.Fatalf("ignored notice changed: %q", stderr.String())
+			}
+			if strings.Contains(stderr.String(), root) || strings.Contains(stderr.String(), "../outside") {
+				t.Fatalf("notice exposed target: %q", stderr.String())
+			}
+			if tc.want || tc.ignoredLink {
+				before := stderr.String()
+				writeExecDependencyHints(ctx, &stderr, execFinished{Outcome: "fail"}, capture)
+				if stderr.String() != before {
+					t.Fatalf("duplicate failure advisory: %q", stderr.String())
+				}
+			} else if len(capture.noticedDependencies) != 0 {
+				t.Fatalf("unwritten advisory recorded: %v", capture.noticedDependencies)
+			}
+		})
+	}
+}
