@@ -1090,10 +1090,11 @@ same CAS transaction and reacquires one Slot exactly once. Explicit Computer
 restart is valid from stopped or latched failed, clears the ordinary service
 restart latch/policy state, and authorizes a fresh attempt without allowing a
 direct Job restart. With current Storage, a stable and fully applied running
-Computer intent whose Job is detached and stopped with no scheduled restart
+Computer intent whose Job is stopped with no scheduled restart
 refuses `start` with `conflict` and `required_operation=restart`. Only a queued
-Job can be claimed. This refusal uses the Job state and intent even if a later
-Storage operation has replaced the last failure.
+Job can be claimed. This refusal uses the Job state and intent even if Storage
+reset retained a terminal Attempt ID or a later Storage operation replaced the
+last failure.
 
 `insufficient_memory` and `insufficient_disk` from launch
 or runtime are exact terminal latches: desired state remains `running`,

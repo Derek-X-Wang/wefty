@@ -35,12 +35,12 @@ func computerDesiredDecision(ctx context.Context, tx readModel, computer Compute
 			"computer_id": computerID, "required_operation": "restart",
 		}, "Computer %q is latched failed; use POST /v1/computers/%s/restart", computerID, computerID)
 	}
-	// A detached, stopped Job with fully applied running intent and no pending
-	// restart cannot be claimed. Start would accept that same intent without
-	// queuing the Job. Require an explicit restart to advance the intent.
+	// A stopped Job with fully applied running intent and no pending restart
+	// cannot be claimed, even if Storage reset retained a terminal Attempt ID.
+	// Start would accept that same intent without queuing the Job.
 	if request.DesiredState == contract.ServiceDesiredRunning && computer.DesiredState == contract.ServiceDesiredRunning &&
 		computer.AppliedRevision == computer.IntentRevision && computer.ReconfigurationRevision == nil &&
-		computer.CurrentJob.State == contract.JobStopped && computer.CurrentJob.CurrentAttemptID == "" &&
+		computer.CurrentJob.State == contract.JobStopped &&
 		computer.CurrentJob.ServiceJob != nil && computer.CurrentJob.NextRestartAt == nil {
 		return false, protocolErrorWithDetails(contract.ErrorConflict, map[string]any{
 			"computer_id": computerID, "required_operation": "restart",
