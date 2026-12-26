@@ -19,39 +19,50 @@ description: Development conventions for working on the wefty codebase itself �
    run execution context. Implementation must match; changing a contract
    means changing the doc in the same commit.
 
-## Gates — run ALL before claiming anything works
+## Gates — hosted PR CI before claiming anything works
 
-```sh
-test -z "$(gofmt -l . | tee /dev/stderr)" # formatting; lists unformatted files
-bash scripts/check-fabric-boundary.sh # tailscale imports only in fabric/tsnet
-go vet ./...
-go test -timeout 45m ./...            # cmd/wefty alone takes up to ~30m on a busy Mac; 60m+ when CPUs are capped
-cd workflows/dogfood && npm ci && npm run lint && npm run typecheck && npm test && npm run build
-```
+Read the source and inspect the diff locally. Use the existing public GitHub
+PR CI, including draft PRs targeting `main`, for routine tests and builds.
+Do not run those gates on Derek's Macs. The full scope remains formatting
+(`gofmt`), Fabric import boundary, `go vet ./...`, `go test ./...`, and the
+dogfood dependency install, lint, typecheck, test and build (the CI `npm test`
+script includes the build).
 
-Never pipe test output through `tail`/`grep` in a way that masks the exit
+Before merging or claiming the gates pass, verify a successful
+`all-tests-pass` and every other required check against the exact current PR
+head, together with independent review. Recheck after any head change. Check
+other applicable CI evidence lanes as well; report skipped, absent or unrun
+checks as NOT-RUN, distinct from passed, failed, pending or cancelled checks.
+Resolve required failures and missing required checks before merge.
+
+Use the failed CI job's logs, exit status and test reports to diagnose failures.
+For Go timeouts, inspect the unfinished tests and per-test times from the
+hosted macOS lane; use the configured CI timeouts and retest fixes through PR
+CI. Never pipe test output through `tail`/`grep` in a way that masks the exit
 code — a `| tail -1` once put a red suite on public main.
 
 ### Sandboxed checks and host checks
 
-`GOFLAGS=-p=2 go test ./l1/... -count=1 -timeout 60m` can run in a sandbox
-that blocks the host boot-identity read (`kern.bootsessionuuid` on macOS).
-The l1 TestMain supplies a fixed test boot identity and keeps real elapsed
-time. Explicitly injected clocks keep their own identity. The strict-path
-test `TestStoreSystemClockBootIdentity` reads the real host identity and
-verifies that OpenStore refuses an unavailable identity before it skips
-the host success path for a permission denial. The injected-failure test
-`TestAttemptLeaseBootIdentityFailureRefusesOpen` always runs.
+The l1 TestMain supplies a fixed test boot identity in a sandbox that blocks
+the host boot-identity read (`kern.bootsessionuuid` on macOS) and keeps real
+elapsed time. Explicitly injected clocks keep their own identity. The
+strict-path test `TestStoreSystemClockBootIdentity` reads the real host
+identity and verifies that OpenStore refuses an unavailable identity before
+it skips the host success path for a permission denial. The injected-failure
+test `TestAttemptLeaseBootIdentityFailureRefusesOpen` always runs.
 
-Run the full Go test gate on the host. `./cmd/wefty` tests launch production
-`wefty-l1` binaries, which require the real host boot identity. `./agent`
-also launches production `wefty-l1` and `wefty-agent` binaries; its in-process
-L1 stores and managed-root process inventory can read the host identity too.
-An l1 test clock does not change those binaries or other packages' tests.
-If the sandbox denies that read, report these host checks as NOT-RUN and
-hand them to the host session. Never send a sandbox-denied command through
-`wefty exec`. Product binaries have no boot-check bypass flag or environment
-variable. A passing l1 subset does not replace the full gates above.
+The full Go test gate needs a runner with access to the real host boot
+identity. `./cmd/wefty` tests launch production `wefty-l1` binaries, which
+require that identity. `./agent` also launches production `wefty-l1` and
+`wefty-agent` binaries; its in-process L1 stores and managed-root process
+inventory can read the host identity too. An l1 test clock does not change
+those binaries or other packages' tests. If a runner denies that read,
+report affected host checks as NOT-RUN and investigate the CI failure or
+missing evidence. Never send a sandbox-denied command through `wefty exec`.
+Product binaries have no boot-check bypass flag or environment variable.
+A passing l1 subset does not replace the full gates above. Any additional
+real-machine, credentialed or production validation still requires its
+existing approvals.
 
 ## Hard rules
 
@@ -70,9 +81,10 @@ variable. A passing l1 subset does not replace the full gates above.
 
 ## CI shape
 
-`contract-gate.yml` (PR + main): unit, sqlite-integration, mac-linux matrix,
-dogfood-workflow — all secretless by construction; `all-tests-pass`
-aggregates fail-closed and is the only required check. `tsnet-smoke.yml`
+`contract-gate.yml` (PR + main): acceptance-image, unit, debian-systemd-252,
+sqlite-integration, mac-linux matrix, service-acceptance, dogfood-workflow
+and branch-gates-workflow — all secretless by construction; `all-tests-pass`
+aggregates fail-closed and is the required aggregate check. `tsnet-smoke.yml`
 (main + weekly, never PRs) holds the only secret; armed via repo variable
 `TSNET_SMOKE_REQUIRED=true`. `tsnet-headscale.yml` (PR + main, secretless)
 runs the four `tsnet_smoke` tests and a tagged-key negative control against a
@@ -80,7 +92,12 @@ Headscale and DERP relay that `scripts/tsnet-headscale-lane.sh` starts on the
 runner; it is not yet an `all-tests-pass` input. `action-pins.yml` (PR +
 weekly, secretless) runs `scripts/action-pins` to resolve each remote `uses:`
 ref through the GitHub API (PR: introduced or changed refs only); exit 3 means
-the API was unavailable, not an invalid pin. It is not an `all-tests-pass` input.
+the API was unavailable, not an invalid pin; rerun the CI job. It is not an
+`all-tests-pass` input. `release-validate.yml` (PR + main) independently runs
+release contract tests, reproducible platform builds and offline verification.
+`service-acceptance-realtiming.yml` and `computer-seats.yml` provide independent
+PR evidence for matching paths on `batch/*` heads or PRs labeled `full-ci`;
+report these checks as NOT-RUN when their triggers or job conditions skip them.
 
 ## Dogfood
 
