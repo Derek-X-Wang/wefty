@@ -1076,6 +1076,9 @@ If any step does not show its Success result, **stop** and ask the owner. Do
 not tear anything down. Control-plane setup and the join cannot be undone with
 a wefty command.
 
+In this path, `CUTOVER` is an absolute path (it starts with `/`) on each
+machine. Some commands use it after a `cd`.
+
 ### L1. Preconditions
 
 All must be true before you make a key or run setup:
@@ -1093,7 +1096,10 @@ All must be true before you make a key or run setup:
 ### L2. Check each machine
 
 1. **Where:** the Linux machine. Do the checks in step 0.6 under "A Linux
-   joining machine". **Success:** as written there, including `Linger=yes`.
+   joining machine", but do not run `loginctl enable-linger` from there unless
+   the owner has authorized that change separately. If it prints `Linger=no`
+   without that authorization, stop. **Success:** as written there, including
+   `Linger=yes`.
 2. **Where:** the Mac. Do step 1 under "The control-plane Mac" in step 0.6: no
    older wefty install. **Success:** as written there. An existing install
    means conversion, which is deferred.
@@ -1115,23 +1121,56 @@ All must be true before you make a key or run setup:
 
 ### L3. Build one set of binaries
 
-1. **Where:** the build machine. Do step 0.3, items 1 to 3. Record `COMMIT`.
-2. **Where:** the build machine, in `CUTOVER/src`. A Linux control plane needs
-   all four binaries. For `aarch64`, use `GOARCH=arm64`:
+1. **Where:** the build machine. Do step 0.3, item 1, for all three machines'
+   CPU types (build machine, Linux, Mac).
+2. **Where:** the build machine, in a new shell used only for this build. Drop
+   the Git settings the shell inherited:
+
+   ```sh
+   for v in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+   export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+   ```
+
+   This changes this shell only. If any inherited Git setting is there to
+   isolate or restrict this shell, do not remove it: stop and ask. Then, in the
+   same shell, do step 0.3, item 2. Record `COMMIT`.
+3. **Where:** the build machine, same shell, in `CUTOVER/src`. Build both sets
+   here instead of step 0.3, item 3, which does not set `GOOS`. A Linux control
+   plane needs all four binaries. Set each `GOARCH` from item 1 (the example is
+   an `x86_64` Linux machine and an `arm64` Mac):
 
    ```sh
    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false \
      -ldflags="-X main.version=$(git rev-parse HEAD)" \
      -o CUTOVER/linux/ ./cmd/wefty ./cmd/wefty-l1 ./cmd/wefty-l3 ./cmd/wefty-agent
-   shasum -a 256 CUTOVER/linux/* CUTOVER/darwin/*
+   CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -buildvcs=false \
+     -ldflags="-X main.version=$(git rev-parse HEAD)" \
+     -o CUTOVER/darwin/ ./cmd/wefty ./cmd/wefty-l1 ./cmd/wefty-l3 ./cmd/wefty-agent
+   for f in CUTOVER/{linux,darwin}/{wefty,wefty-l1,wefty-l3,wefty-agent}; do
+     go version -m "$f" | grep -E 'GOOS=|GOARCH='
+     shasum -a 256 "$f"
+   done
    ```
 
-3. Copy each set to its machine by a private channel.
-4. **Where:** the Linux machine run `sha256sum CUTOVER/linux/*`; the Mac run
-   `shasum -a 256 CUTOVER/darwin/*`. Then run `--version` on `wefty`,
-   `wefty-l1`, `wefty-l3` and `wefty-agent` in that machine's folder.
-   **Success:** the checksums match the build machine's, and all four print
-   `COMMIT`.
+   **Success:** each of the eight files shows the `GOOS` and `GOARCH` of its
+   target machine. Record the eight checksums.
+4. Copy each set to its machine by a private channel.
+5. **Where:** the Linux machine, then the Mac. Check the four staged files by
+   name. On Linux:
+
+   ```sh
+   uname -m
+   cd CUTOVER/linux
+   chmod 755 wefty wefty-l1 wefty-l3 wefty-agent
+   sha256sum wefty wefty-l1 wefty-l3 wefty-agent
+   for b in wefty wefty-l1 wefty-l3 wefty-agent; do ./$b --version; done
+   ```
+
+   On the Mac, use `CUTOVER/darwin` and `shasum -a 256`.
+
+   **Success:** on each machine, `uname -m` matches the `GOARCH` of its set,
+   all four checksums equal the build machine's for that set, and all four
+   files print `COMMIT`.
 
 ### L4. Set up the Linux control plane (one-way)
 
@@ -1145,44 +1184,71 @@ All must be true before you make a key or run setup:
    ```
 
    Use the printed value as `CP_NODE_ID`. Check that the coordinator line says
-   `default`, then paste each key only at its own no-echo prompt.
+   `default`, then paste each key only at its own no-echo prompt. Run
+   `echo "exit $?"` right after setup and record the number.
 
-   **Success:** exit 0; every readiness line in step 1.4's report, including
-   `smoke run: VERIFIED`; a `Join code (non-secret):` line; and a
-   `Linux logout survival:` note that says the services survive logout.
+   **Success:** exit 0; every readiness line `VERIFIED`, including
+   `L1 → L3 direction`, `L3 → L1 direction` and `smoke run`; a
+   `Join code (non-secret):` line; and a `Linux logout survival:` note that says
+   the services survive logout. If a direction line says `NOT-RUN`, record it
+   as `NOT-RUN` with its reason. It is not a pass.
 
    The built-in smoke run is a fixed `true` script, pinned to this Node. It
    sends none of your files.
-3. **Where:** the Linux machine. Run `~/.local/bin/wefty doctor`.
-   **Success:** exit 0. Checks that need a second machine stay `NOT-RUN`.
+3. **Where:** the Linux machine. Run `~/.local/bin/wefty doctor`, then
+   `echo "exit $?"`.
+   **Success:** exit 0. Record both direction lines as printed. Checks that need
+   a second machine stay `NOT-RUN`.
 
 ### L5. Join the first Mac (one-way)
 
 1. **Where:** the admin console. Make the two joining keys as in step 0.5.
-2. **Where:** the Mac, in a new Terminal window:
+2. **Before you use the join code**, confirm the default coordinator: the
+   Linux setup said `Join keys will go to coordinator: default`, and the check
+   in L2, item 3, printed `clean` on the Mac. Do not add `--coordinator-url` or
+   `--control-url`. If either check fails, stop.
+3. **Where:** the Mac, in a new Terminal window. The first command waits
+   without showing what you type. Paste the join code and press Return:
 
    ```sh
-   CUTOVER/darwin/wefty setup --role join --join-code JOIN_CODE
+   read -rs JOIN_CODE
+   CUTOVER/darwin/wefty setup --role join --join-code "$JOIN_CODE"
+   echo "exit $?"
    ```
 
-   Do not use `--with-person` or `--convert-plain`.
+   Do not print the join code or copy it into a note, log or chat. Do not use
+   `--with-person` or `--convert-plain`. Before you paste a join key, check that
+   the coordinator line says `default`.
 
-   **Success:** exit 0, `Installation role: join`, readiness `VERIFIED`,
-   `smoke run: VERIFIED` and `This machine is node JOIN_NODE_ID.`
-3. **Where:** the Mac. Run `~/.local/bin/wefty doctor`. **Success:** exit 0.
-   Sleep and FileVault findings are advisory.
-4. **Where:** the Linux machine. Run `~/.local/bin/wefty status`.
+   **Success:** exit 0, `Installation role: join`, every readiness line
+   `VERIFIED`, including `L1 → L3 direction`, `L3 → L1 direction` and
+   `smoke run`, and `This machine is node JOIN_NODE_ID.` Record a `NOT-RUN`
+   direction line as in L4.
+4. **Where:** the Mac. Run `~/.local/bin/wefty doctor`, then `echo "exit $?"`.
+   **Success:** exit 0. Record both direction lines as printed. Doctor checks
+   sleep and FileVault only on a control-plane Mac, so both are `NOT-RUN` for
+   this joined Mac.
+5. **Where:** the Linux machine. Run `~/.local/bin/wefty status`, then
+   `echo "exit $?"`.
    **Success:** exit 0; two Nodes, both `alive`, claims `enabled`, the same
    `AGENT VERSION` (`COMMIT`); `AUTO-ADMITTED` is `false` for the control
    plane and `true` for the Mac.
-5. **Where:** the admin console. Revoke any unused key from this run.
+6. **Where:** the admin console. Revoke any unused key from this run.
 
 ### L6. Record and stop
 
-Write a short summary with no keys, host names or network names: `COMMIT`, the
-two setup exit codes, the two smoke results, both doctor exit codes and the
-status result. Mark everything listed as deferred above as NOT-RUN. This path
-ends here.
+Write a short summary with no keys, join code, host names or network names:
+
+- `COMMIT`, and the result of the architecture, version and checksum
+  comparison in L3;
+- for both Linux and the Mac: the actual setup and doctor exit codes, the
+  readiness lines, both direction lines and the smoke result;
+- the status exit code and result.
+
+Write `NOT-RUN` for any of these that you do not have. Also mark as `NOT-RUN`
+the joined Mac's sleep and FileVault checks, every policy line that doctor
+leaves `NOT-RUN`, and everything listed as deferred above. This path ends
+here.
 
 ## Evidence to record
 
