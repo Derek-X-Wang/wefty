@@ -53,7 +53,10 @@ func TestTreeRoundTrip(t *testing.T) {
 			git("init", "--bare", "--object-format="+string(format))
 			file := reference(format, "content\x00\xff")
 			link := reference(format, "a.c")
-			for ref, payload := range map[Blob]string{file: "content\x00\xff", link: "a.c"} {
+			metadata := reference(format, "# Git metadata\n")
+			for ref, payload := range map[Blob]string{
+				file: "content\x00\xff", link: "a.c", metadata: "# Git metadata\n",
+			} {
 				if err := s.Put(ref, strings.NewReader(payload)); err != nil {
 					t.Fatal(err)
 				}
@@ -65,7 +68,7 @@ func TestTreeRoundTrip(t *testing.T) {
 			if entries, err := s.GetTree(empty); err != nil || len(entries) != 0 {
 				t.Fatalf("empty tree read = %v, %v", entries, err)
 			}
-			refs := map[string]ObjectRef{file.OID: file, link.OID: link}
+			refs := map[string]ObjectRef{file.OID: file, link.OID: link, metadata.OID: metadata}
 			child, err := s.PutTree([]TreeEntry{{Name: "nested", Mode: File, OID: file.OID}}, refs)
 			if err != nil {
 				t.Fatal(err)
@@ -74,6 +77,9 @@ func TestTreeRoundTrip(t *testing.T) {
 			// A directory named a sorts after a.c and before a0. Raw non-UTF-8
 			// names and spaces survive without normalization or JSON escaping.
 			want := []TreeEntry{
+				{Name: ".gitmodules", Mode: File, OID: metadata.OID},
+				{Name: ".g\u0130t", Mode: File, OID: file.OID},
+				{Name: ".g\u0130tmodules", Mode: Symlink, OID: link.OID},
 				{Name: "a.c", Mode: File, OID: file.OID},
 				{Name: "a", Mode: Directory, OID: child.OID},
 				{Name: "a0", Mode: Executable, OID: file.OID},
@@ -108,6 +114,8 @@ func TestTreeRoundTrip(t *testing.T) {
 			if again, err := s.GetTree(root); err != nil || !slices.Equal(again, want) {
 				t.Fatalf("immutable tree changed: %v, %v", again, err)
 			}
+			// This fixture includes a regular .gitmodules file with valid content.
+			// Git also checks metadata types and contents across the object graph.
 			git("fsck", "--full", "--strict")
 		})
 	}
@@ -176,9 +184,16 @@ func TestTreeRejectsGitReservedAliases(t *testing.T) {
 			t.Errorf("reserved entry %+v decoded: %v", entry, err)
 		}
 	}
-	// Ordinary metadata files, raw backslashes and 255-byte names are valid.
-	for _, name := range []string{".gitignore", `.git-notes`, `raw\name`, strings.Repeat("x", maxTreeName)} {
-		entry := TreeEntry{Name: name, Mode: File, OID: oid}
+	// The codec preserves ordinary metadata files and raw names. Git fsck's
+	// separate metadata type/content checks can reject a .gitmodules directory.
+	for _, entry := range []TreeEntry{
+		{Name: ".gitignore", Mode: File, OID: oid},
+		{Name: ".gitmodules", Mode: File, OID: oid},
+		{Name: ".gitmodules", Mode: Directory, OID: treeReference(SHA1, nil).OID},
+		{Name: `.git-notes`, Mode: File, OID: oid},
+		{Name: `raw\name`, Mode: File, OID: oid},
+		{Name: strings.Repeat("x", maxTreeName), Mode: File, OID: oid},
+	} {
 		body, err := encodeTree(SHA1, []TreeEntry{entry})
 		if err != nil {
 			t.Fatal(err)
@@ -187,6 +202,64 @@ func TestTreeRejectsGitReservedAliases(t *testing.T) {
 		if err != nil || !slices.Equal(got, []TreeEntry{entry}) {
 			t.Fatalf("valid entry round-trip %+v: %v, %v", entry, got, err)
 		}
+	}
+}
+
+func TestTreeReservedNamesUseASCIICaseFolding(t *testing.T) {
+	for _, format := range []ObjectFormat{SHA1, SHA256} {
+		t.Run(string(format), func(t *testing.T) {
+			oid := reference(format, "x").OID
+			for _, entry := range []TreeEntry{
+				{Name: ".g\u0130t", Mode: File, OID: oid},
+				{Name: ".g\u0130tmodules", Mode: Symlink, OID: oid},
+				{Name: "raw\\.g\u0130t", Mode: File, OID: oid},
+			} {
+				want := rawTreeEntry(string(entry.Mode), entry.Name, oid)
+				body, err := encodeTree(format, []TreeEntry{entry})
+				if err != nil || !slices.Equal(body, want) {
+					t.Fatalf("valid name %q encoded as %x: %v", entry.Name, body, err)
+				}
+				got, err := decodeTree(format, want)
+				if err != nil || !slices.Equal(got, []TreeEntry{entry}) {
+					t.Fatalf("valid name %q decoded as %v: %v", entry.Name, got, err)
+				}
+			}
+		})
+	}
+}
+
+func TestTreeReservedNamesStopAtGitInvalidUTF8(t *testing.T) {
+	for _, format := range []ObjectFormat{SHA1, SHA256} {
+		t.Run(string(format), func(t *testing.T) {
+			oid := reference(format, "x").OID
+			for _, suffix := range []string{"\ufffe", "\uffff"} {
+				for _, entry := range []TreeEntry{
+					{Name: ".git" + suffix, Mode: File, OID: oid},
+					{Name: ".gitmodules" + suffix, Mode: Symlink, OID: oid},
+				} {
+					if _, err := encodeTree(format, []TreeEntry{entry}); !errors.Is(err, ErrInvalid) {
+						t.Errorf("reserved name %q encoded: %v", entry.Name, err)
+					}
+					if _, err := decodeTree(format, rawTreeEntry(string(entry.Mode), entry.Name, oid)); !errors.Is(err, ErrInvalid) {
+						t.Errorf("reserved name %q decoded: %v", entry.Name, err)
+					}
+				}
+			}
+			// A genuine U+FFFD and noncharacters outside a reserved match remain
+			// valid raw names, including a malformed prefix of a reserved name.
+			for _, name := range []string{".git\ufffd", "ordinary\ufffe", "ordinary\uffff", ".gi\ufffet"} {
+				entry := TreeEntry{Name: name, Mode: File, OID: oid}
+				want := rawTreeEntry(string(entry.Mode), name, oid)
+				body, err := encodeTree(format, []TreeEntry{entry})
+				if err != nil || !slices.Equal(body, want) {
+					t.Fatalf("valid name %q encoded as %x: %v", name, body, err)
+				}
+				got, err := decodeTree(format, want)
+				if err != nil || !slices.Equal(got, []TreeEntry{entry}) {
+					t.Fatalf("valid name %q decoded as %v: %v", name, got, err)
+				}
+			}
+		})
 	}
 }
 

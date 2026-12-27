@@ -44,6 +44,9 @@ type TreeEntry struct {
 // digests in this Workspace, then durably publishes the canonical tree itself.
 // references supplies the full reference for each OID, from the caller's
 // Workspace metadata or successful uploads. Extra index entries are ignored.
+// Git fsck also checks metadata object types and contents (for example,
+// .gitmodules and .gitattributes). Full fsck compatibility requires a separate
+// pre-ingestion check of the complete tree and its reachable objects.
 // The caller must establish successful Put/PutTree publication for all reachable
 // objects before committing a version. Reading a child is not proof of durable
 // publication. Future pruning and publication must share the Workspace lock.
@@ -202,16 +205,20 @@ func validateTree(format ObjectFormat, entries []TreeEntry) (int, error) {
 // accepted names retain their exact bytes. See Git v2.52 fsck.c, path.c and
 // utf8.c. General filesystem collisions belong to materialization.
 func reservedTreeName(name string, mode TreeMode) bool {
-	// Git also stops its HFS+ comparison at malformed UTF-8.
-	hfsName, _, _ := strings.Cut(strings.ToValidUTF8(name, "\x00"), "\x00")
+	// Git's HFS+ comparison stops at malformed UTF-8, including U+FFFE and
+	// U+FFFF, which Go's UTF-8 decoder accepts. Preserve the original name.
+	hfsName := strings.ToValidUTF8(name, "\x00")
+	if end := strings.IndexAny(hfsName, "\x00\ufffe\uffff"); end >= 0 {
+		hfsName = hfsName[:end]
+	}
 	// HFS+ ignores these code points in the reserved names.
-	hfs := strings.ToLower(strings.Map(func(r rune) rune {
+	hfs := strings.Map(func(r rune) rune {
 		if r >= '\u200c' && r <= '\u200f' || r >= '\u202a' && r <= '\u202e' ||
 			r >= '\u206a' && r <= '\u206f' || r == '\ufeff' {
 			return -1
 		}
-		return r
-	}, hfsName))
+		return lowerASCII(r)
+	}, hfsName)
 	if hfs == ".git" || mode == Symlink && gitMetadataName(hfs) {
 		return true
 	}
@@ -219,13 +226,21 @@ func reservedTreeName(name string, mode TreeMode) bool {
 	// spaces, and supports alternate streams and short filename aliases.
 	for _, part := range strings.Split(name, `\`) {
 		base, _, _ := strings.Cut(part, ":")
-		base = strings.ToLower(strings.TrimRight(base, " ."))
+		base = strings.Map(lowerASCII, strings.TrimRight(base, " ."))
 		if base == ".git" || base == "git~1" || mode == Symlink &&
 			(gitMetadataName(base) || gitMetadataShortName(base)) {
 			return true
 		}
 	}
 	return false
+}
+
+// Git's reserved names are ASCII and its comparisons fold only ASCII letters.
+func lowerASCII(r rune) rune {
+	if 'A' <= r && r <= 'Z' {
+		return r + ('a' - 'A')
+	}
+	return r
 }
 
 func gitMetadataName(name string) bool {
