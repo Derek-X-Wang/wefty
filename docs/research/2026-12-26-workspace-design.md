@@ -28,8 +28,8 @@ authority. It does not need a new filesystem.
 5. **First build slice: opt-in file return for `wefty exec`.** Existing exec
    captures do not change.
 
-Seven questions need the owner before W3. They are at the
-[end of this note](#questions-for-the-owner-before-w3).
+The owner accepted seven design defaults on 2026-12-26. They are at the
+[end of this note](#owner-decisions).
 
 ## 1. Nouns
 
@@ -435,26 +435,26 @@ Reconsider mounts only if W4 shows that building a directory is too slow.
 | W5 | A full store gives `return_failed`, and the Run still completes |
 | W5 | Nothing is written to the caller's checkout without an explicit command |
 
-## Questions for the owner before W3
+## Owner decisions
 
-Each has a default, so an answer of "defaults" is enough.
+Decided by the owner on 2026-12-26. They settle the design for W3. They do not
+start W3: the fleet cutover (#1743 and #903) stays first.
 
-1. **May L1 hold whole file trees?** Default: yes, for the reasons in section 4. Cost:
-   the control plane needs more disk and becomes more important to protect.
-2. **What if the control-plane disk is lost?** Default: the first cut ships with
-   manual export and import, and says clearly that it has no automatic backup.
-   The alternative is scheduled backup to a second machine, which adds another
-   copy that deletion must prove.
-3. **Is separate storage per Workspace acceptable?** Default: yes. It uses more
-   disk but makes deletion honest.
-4. **How long do old versions and side branches stay?** Default: 30 days, plus the
-   last 20 versions. Longer is safer against mistakes and worse for secrets.
-5. **Should a failed command return files?** Default: yes, on a side branch, never
-   on the head.
-6. **Should automatic return refuse likely secret files?** Default: yes, by file
-   name, with a list of what was refused. It will sometimes refuse a harmless file.
-7. **Who may write to a Workspace?** Default: its owner, and Attempts of Jobs the
-   owner submitted with that Workspace named. No sharing between people yet.
+1. **L1 holds whole file trees.** Cost: the control plane needs more disk and
+   becomes more important to protect.
+2. **The first cut has manual export and import only.** The product says clearly
+   that it has no automatic backup. Files that were not exported are lost with the
+   disk. Scheduled backup to a second machine was not chosen, because it adds
+   another copy that deletion must prove.
+3. **Each Workspace has separate storage.** It uses more disk but makes deletion
+   honest.
+4. **Old versions and side branches stay 30 days**, and the last 20 versions always
+   stay.
+5. **A failed command returns its files on a side branch**, never on the head.
+6. **Automatic return refuses likely secret files by name** and lists them. It will
+   sometimes refuse a harmless file.
+7. **Only the owner may write**, and Attempts of Jobs the owner submitted with that
+   Workspace named. No sharing between people yet.
 
 ## ADR and contract effects
 
