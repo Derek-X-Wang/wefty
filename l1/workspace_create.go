@@ -95,9 +95,16 @@ type workspaceRoot struct {
 
 func (r *workspaceRoot) Close() error { return r.dir.Close() }
 
+// syncWorkspaceRootParent is a test seam for the sync before the first claim.
+var syncWorkspaceRootParent = durable.SyncDir
+
 // openWorkspaceRoot opens the explicit private root at path, claiming it for
 // this database the first time. It never derives a root from the database's
 // folder, which sibling databases and preflight copies share.
+//
+// The caller must durably provision the root's ancestors and any symlinks used
+// to reach it, and keep the paths stable through opening and use. This entry
+// syncs the root's actual parent before its first claim.
 //
 // The binding names the root's real path, the real path of the database file
 // SQLite has open, and the database's authority instance. The same bytes are
@@ -151,6 +158,17 @@ func (s *Store) openWorkspaceRoot(ctx context.Context, path string) (root *works
 		return nil, protocolError(contract.ErrorConflict, "Workspace root must be private to its owner")
 	}
 	if stored == "" {
+		// MkdirAll syncs the lexical parent, which can differ from the real
+		// parent when the root itself is a symlink. Sync the resolved root's
+		// entry even if MkdirAll memoized an earlier sync of the supplied path.
+		parent, err := os.OpenRoot(filepath.Dir(path))
+		if err != nil {
+			return nil, internalError(err, "open Workspace root parent")
+		}
+		defer parent.Close()
+		if err := syncWorkspaceRootParent(parent); err != nil {
+			return nil, internalError(err, "sync Workspace root parent")
+		}
 		if err := claimWorkspaceRoot(dir, binding); err != nil {
 			return nil, err
 		}

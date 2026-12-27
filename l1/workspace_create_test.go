@@ -290,6 +290,92 @@ func TestCreateEmptyWorkspaceHasOneWinnerPerKey(t *testing.T) {
 	f.check(t, 1, callers)
 }
 
+func TestWorkspaceRootSyncsItsResolvedParentBeforeClaim(t *testing.T) {
+	for _, kind := range []string{"direct", "ancestor symlink", "final symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			store := openWorkspaceStore(t, filepath.Join(t.TempDir(), "l1.sqlite"))
+			parent := t.TempDir()
+			target := filepath.Join(parent, "workspace-root")
+			path := target
+			switch kind {
+			case "ancestor symlink":
+				alias := filepath.Join(t.TempDir(), "alias")
+				if err := os.Symlink(parent, alias); err != nil {
+					t.Fatal(err)
+				}
+				path = filepath.Join(alias, "workspace-root")
+			case "final symlink":
+				if err := os.Mkdir(target, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				path = filepath.Join(t.TempDir(), "alias")
+				if err := os.Symlink(target, path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			parentInfo, err := os.Stat(parent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			injected := errors.New("injected Workspace root parent sync failure")
+			syncs := 0
+			previous := syncWorkspaceRootParent
+			syncWorkspaceRootParent = func(dir *os.Root) error {
+				info, err := dir.Stat(".")
+				if err != nil || !os.SameFile(info, parentInfo) {
+					t.Fatalf("sync parent %q = %v, %v; want directory %q", dir.Name(), info, err, parent)
+				}
+				if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
+					t.Fatalf("root before parent sync holds %v, %v; want no claim yet", entries, err)
+				}
+				syncs++
+				if syncs == 1 {
+					return injected
+				}
+				return previous(dir)
+			}
+			t.Cleanup(func() { syncWorkspaceRootParent = previous })
+
+			root, err := store.openWorkspaceRoot(t.Context(), path)
+			if root != nil {
+				root.Close()
+				t.Fatal("parent sync failure returned a Workspace root")
+			}
+			if !errors.Is(err, injected) {
+				t.Fatalf("root open = %v, want the parent sync failure", err)
+			}
+			var bindings int
+			if err := store.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM workspace_root_binding`).Scan(&bindings); err != nil || bindings != 0 {
+				t.Fatalf("after parent sync failure: %d bindings, %v; want none", bindings, err)
+			}
+			if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
+				t.Fatalf("after parent sync failure root holds %v, %v; want no claim", entries, err)
+			}
+
+			// Retry in the same process, where MkdirAll has already memoized a sync.
+			root, err = store.openWorkspaceRoot(t.Context(), path)
+			if err != nil {
+				t.Fatalf("retry root open: %v", err)
+			}
+			defer root.Close()
+			if err := store.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM workspace_root_binding`).Scan(&bindings); err != nil || bindings != 1 {
+				t.Fatalf("after retry: %d bindings, %v; want one", bindings, err)
+			}
+			// Both the supplied and resolved paths can reopen the bound root.
+			for _, reopenPath := range []string{path, target} {
+				reopened, err := store.openWorkspaceRoot(t.Context(), reopenPath)
+				if err != nil {
+					t.Fatalf("reopen %q: %v", reopenPath, err)
+				}
+				reopened.Close()
+			}
+			if syncs != 2 {
+				t.Fatalf("parent synced %d times; want one attempt and one retry", syncs)
+			}
+		})
+	}
+}
+
 func TestWorkspaceRootBelongsToOneDatabase(t *testing.T) {
 	refuse := func(t *testing.T, store *Store, path string) {
 		t.Helper()
