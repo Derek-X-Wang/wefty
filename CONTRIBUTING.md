@@ -8,20 +8,17 @@ Contributions require a Developer Certificate of Origin sign-off. Create signed
 commits with `git commit -s`; the added `Signed-off-by` line records that you
 have the right to submit the contribution under the project's license.
 
-Before opening a pull request, run the repository gates:
+Open a draft pull request from a feature branch and use the existing GitHub
+Actions workflows for routine tests and builds. The hosted contract gate covers
+Go formatting, vet, the full Go test suite, the Fabric boundary, dogfood lint,
+typecheck, build and smoke tests, and other runner-covered checks. Routine
+testing and builds belong on these hosted runners.
 
-```sh
-test -z "$(gofmt -l .)"
-go vet ./...
-go test -timeout 30m ./...
-bash scripts/check-fabric-boundary.sh
-
-cd workflows/dogfood
-npm ci
-npm run lint
-npm run typecheck
-npm test
-```
+Before merging, require passing CI for the exact pull request head and an
+independent review of that head. Report observed check results and mark checks
+that did not run as NOT-RUN. Hardware-only checks, live network checks and
+installation on machines outside the normal CI runners require separate
+authorization.
 
 The [v1 design](docs/2026-08-06-wefty-v1-design.md) and accepted
 [architecture decisions](docs/adr/) are the decision authority. Changes that

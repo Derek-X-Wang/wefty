@@ -198,9 +198,10 @@ func reportExecRun(ctx context.Context, clients *apiClients, record contract.Run
 // Check at most once a minute. Load fluctuations within a busy period are not
 // changes of reason; only a different reason merits another waiting line.
 type execWaitingAnnouncer struct {
-	nodeID    string
-	checkedAt time.Time
-	reasonKey string
+	nodeID          string
+	checkedAt       time.Time
+	reasonKey       string
+	queuedHintShown bool
 }
 
 func (a *execWaitingAnnouncer) announce(ctx context.Context, clients *apiClients, stdout, stderr io.Writer, record contract.RunRecord, jsonOutput bool, now time.Time) error {
@@ -214,6 +215,10 @@ func (a *execWaitingAnnouncer) announce(ctx context.Context, clients *apiClients
 	}
 	a.reasonKey = key
 	line := fmt.Sprintf("wefty: run %s is %s; %s\n", record.RunID, record.Status, reason)
+	if !jsonOutput && record.Status == contract.RunQueued && !a.queuedHintShown {
+		line += "wefty: waiting notices only repeat when the reason changes. Keep the original run; don't resubmit just because it is quiet.\n"
+		a.queuedHintShown = true
+	}
 	if _, err := io.WriteString(stderr, line); err != nil {
 		return err
 	}

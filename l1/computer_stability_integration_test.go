@@ -48,6 +48,12 @@ func TestComputerRenewalRequiresCurrentDisplayPublicationForHealth(t *testing.T)
 				if err != nil || queued.NextRestartAt == nil {
 					t.Fatalf("previous attempt completion: next_restart=%v err=%v", queued.NextRestartAt, err)
 				}
+				unchanged, err := h.store.SetComputerDesiredState(t.Context(), computer.ComputerID,
+					computerDesiredRequest(computer, contract.ServiceDesiredRunning, "operator"))
+				if err != nil || unchanged.IntentRevision != computer.IntentRevision || unchanged.CurrentJob.State != contract.JobQueued ||
+					unchanged.CurrentJob.NextRestartAt == nil || !unchanged.CurrentJob.NextRestartAt.Equal(*queued.NextRestartAt) {
+					t.Fatalf("start during scheduled restart = %#v err=%v", unchanged, err)
+				}
 				h.clock.Advance(queued.NextRestartAt.Sub(h.clock.Now()))
 			}
 			claim := startComputerAttempt(t, h, node, nil)

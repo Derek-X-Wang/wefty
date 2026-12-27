@@ -87,12 +87,8 @@ jobs:
           go test -timeout=20m -tags=sqlite_integration ./...
 
   mac-linux-runner:
-    name: mac-linux-runner / ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+    name: mac-linux-runner / ubuntu-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -100,16 +96,35 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
       - name: Run cross-platform runner and contract tests
-        if: matrix.os != 'macos-latest'
         run: go test -timeout=45m ./...
+
+  macos-contract:
+    name: macos-contract / macos-latest
+    runs-on: macos-latest
+    # The former three jobs totalled 78m03s (#1760) and 81m37s (#1754),
+    # including setup. Allow headroom for cold builds and segment cleanup.
+    timeout-minutes: 120
+    outputs:
+      runner: ${{ steps.runner.outputs.result }}
+      acceptance-cmd: ${{ steps['acceptance-cmd'].outputs.result }}
+      acceptance-rest: ${{ steps['acceptance-rest'].outputs.result }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      # The segment wrapper records an ordinary test failure and returns only
+      # after isolation is restored. A setup/cleanup failure stops later steps.
       - name: Run cross-platform runner and contract tests (per-test times)
-        if: matrix.os == 'macos-latest'
+        id: runner
         # cmd/wefty takes 1107-1552 s on hosted macOS runners and hit 30m
         # (#163, #1034, #1326; growth tracked in #1035); a hang still fails here.
         # -json records every test's elapsed time for #1035. The log shows the
         # package lines as before, then the output of every test that failed
         # or did not finish (a timeout panic ends a test without a fail event).
         run: |
+          segment=$(cat <<'TESTS'
           report="$RUNNER_TEMP/go-test.json"
           set +e
           go test -json -timeout=45m ./... | tee "$report" | jq --unbuffered -rj 'select((.Action == "output" and .Test == null) or .Action == "build-output") | .Output'
@@ -129,14 +144,55 @@ jobs:
           fi
           [ "${status[1]}" -eq 0 ] && [ "${status[2]}" -eq 0 ] || exit 1
           exit "${status[0]}"
+          TESTS
+          )
+          bash scripts/contract-gate-macos-segment.sh bash -e -c "$segment"
       - name: Upload per-test times
-        if: always() && matrix.os == 'macos-latest'
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: go-test-json-macos-latest
           path: ${{ runner.temp }}/go-test.json
           retention-days: 14
           if-no-files-found: warn
+      # Recheck out the same commit with checkout's normal clean/reset before
+      # each suite, keeping the one setup-go installation and build cache.
+      - uses: actions/checkout@v7
+      - name: Run service acceptance suite (macOS cmd)
+        id: acceptance-cmd
+        env:
+          SHARD: cmd
+          SKIP: ""
+        run: bash scripts/contract-gate-macos-segment.sh go test -p 1 -timeout=45m -tags=service_acceptance ./cmd/wefty
+      - uses: actions/checkout@v7
+      - name: Run service acceptance suite (macOS rest)
+        id: acceptance-rest
+        env:
+          SHARD: rest
+          SKIP: cmd/wefty
+        run: |
+          segment=$(cat <<'TESTS'
+          set -o pipefail
+          skip=()
+          for dir in $SKIP; do skip+=(-e "github.com/Derek-X-Wang/wefty/$dir"); done
+          packages=$(go list -tags=service_acceptance ./... | grep -vxF "${skip[@]}")
+          # shellcheck disable=SC2086 # one import path per word
+          go test -p 1 -timeout=45m -tags=service_acceptance $packages
+          TESTS
+          )
+          bash scripts/contract-gate-macos-segment.sh bash -e -c "$segment"
+      - name: Enforce macOS segment results
+        if: always()
+        env:
+          RUNNER_RESULT: ${{ steps.runner.outputs.result }}
+          ACCEPTANCE_CMD_RESULT: ${{ steps['acceptance-cmd'].outputs.result }}
+          ACCEPTANCE_REST_RESULT: ${{ steps['acceptance-rest'].outputs.result }}
+        run: |
+          set -eu
+          printf '%s\n' "runner=$RUNNER_RESULT" "acceptance-cmd=$ACCEPTANCE_CMD_RESULT" "acceptance-rest=$ACCEPTANCE_REST_RESULT"
+          test "$RUNNER_RESULT" = success
+          test "$ACCEPTANCE_CMD_RESULT" = success
+          test "$ACCEPTANCE_REST_RESULT" = success
 
   service-acceptance:
     name: service-acceptance / ${{ matrix.os }} / ${{ matrix.shard }}
@@ -145,9 +201,8 @@ jobs:
       matrix:
         # This suite decides when the whole gate ends (#1035). -p 1 runs
         # packages one after another, so runners divide it by package. On
-        # hosted macOS: cmd/wefty alone (960-1245 s) and every other package
-        # (1395-1455 s). On ubuntu-latest the whole suite took 37-42 min, so it
-        # splits three ways: cmd/wefty (~890 s), l1 (~800 s) and every other
+        # ubuntu-latest the whole suite took 37-42 min, so it splits three
+        # ways: cmd/wefty (~890 s), l1 (~800 s) and every other
         # package. A "rest" leg skips each package that has its own leg on the
         # same OS; scripts/contract_gate_service_acceptance_split_test.go
         # checks that each OS runs every package exactly once.
@@ -159,11 +214,6 @@ jobs:
           - os: ubuntu-latest
             shard: rest
             skip: cmd/wefty l1
-          - os: macos-latest
-            shard: cmd
-          - os: macos-latest
-            shard: rest
-            skip: cmd/wefty
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -274,6 +324,7 @@ jobs:
       - debian-systemd-252
       - sqlite-integration
       - mac-linux-runner
+      - macos-contract
       - service-acceptance
       - dogfood-workflow
       - branch-gates-workflow
@@ -290,6 +341,10 @@ jobs:
           DEBIAN_SYSTEMD_252_RESULT: ${{ needs['debian-systemd-252'].result }}
           SQLITE_RESULT: ${{ needs['sqlite-integration'].result }}
           MAC_LINUX_RESULT: ${{ needs['mac-linux-runner'].result }}
+          MACOS_CONTRACT_RESULT: ${{ needs['macos-contract'].result }}
+          MACOS_RUNNER_RESULT: ${{ needs['macos-contract'].outputs.runner }}
+          MACOS_ACCEPTANCE_CMD_RESULT: ${{ needs['macos-contract'].outputs['acceptance-cmd'] }}
+          MACOS_ACCEPTANCE_REST_RESULT: ${{ needs['macos-contract'].outputs['acceptance-rest'] }}
           SERVICE_ACCEPTANCE_RESULT: ${{ needs['service-acceptance'].result }}
           DOGFOOD_RESULT: ${{ needs['dogfood-workflow'].result }}
           BRANCH_GATES_RESULT: ${{ needs['branch-gates-workflow'].result }}
@@ -301,6 +356,10 @@ jobs:
             "debian-systemd-252=$DEBIAN_SYSTEMD_252_RESULT" \
             "sqlite-integration=$SQLITE_RESULT" \
             "mac-linux-runner=$MAC_LINUX_RESULT" \
+            "macos-contract=$MACOS_CONTRACT_RESULT" \
+            "macos-runner=$MACOS_RUNNER_RESULT" \
+            "macos-acceptance-cmd=$MACOS_ACCEPTANCE_CMD_RESULT" \
+            "macos-acceptance-rest=$MACOS_ACCEPTANCE_REST_RESULT" \
             "service-acceptance=$SERVICE_ACCEPTANCE_RESULT" \
             "dogfood-workflow=$DOGFOOD_RESULT" \
             "branch-gates-workflow=$BRANCH_GATES_RESULT"
@@ -309,6 +368,10 @@ jobs:
           test "$DEBIAN_SYSTEMD_252_RESULT" = success
           test "$SQLITE_RESULT" = success
           test "$MAC_LINUX_RESULT" = success
+          test "$MACOS_CONTRACT_RESULT" = success
+          test "$MACOS_RUNNER_RESULT" = success
+          test "$MACOS_ACCEPTANCE_CMD_RESULT" = success
+          test "$MACOS_ACCEPTANCE_REST_RESULT" = success
           test "$SERVICE_ACCEPTANCE_RESULT" = success
           test "$DOGFOOD_RESULT" = success
           test "$BRANCH_GATES_RESULT" = success
