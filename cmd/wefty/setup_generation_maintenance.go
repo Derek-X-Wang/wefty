@@ -47,7 +47,7 @@ func checkGenerationMaintenance(host setupHost, paths setupPaths, kind string) (
 		if r.NodeID != c.NodeID {
 			return &agentinstall.MaintenanceRefusal{Message: "rolling receipt belongs to another node; let rolling recovery complete with `wefty upgrade --rolling`"}
 		}
-		if r.Phase != "complete" && r.Phase != "rolled_back" || r.RecoveryState != "" && r.RecoveryState != "complete" && r.RecoveryState != "rolled_back" && r.RecoveryState != "recovered" {
+		if !settledRollingReceipt(r) {
 			return &agentinstall.MaintenanceRefusal{Message: "interrupted or unresolved rolling operation " + r.OperationID + " at " + r.Phase + "; let the rolling recovery complete with `wefty upgrade --rolling`"}
 		}
 		return nil
@@ -59,6 +59,12 @@ func checkGenerationMaintenance(host setupHost, paths setupPaths, kind string) (
 		}
 	}
 	return c, nil, maintenanceError(err)
+}
+
+// Conversion accepts only this receipt state, so a retained receipt in any
+// other state cannot describe a converted generation.
+func settledRollingReceipt(r *upgradeRollingReceipt) bool {
+	return (r.Phase == "complete" || r.Phase == "rolled_back") && slices.Contains([]string{"", "complete", "rolled_back", "recovered"}, r.RecoveryState)
 }
 
 // Catalog state is diagnostic here; it never authorizes legacy activation.

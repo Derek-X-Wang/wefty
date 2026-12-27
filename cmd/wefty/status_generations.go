@@ -327,6 +327,15 @@ func collectRollingStatus(ctx context.Context, nodeConfig string, nodes l1.NodeL
 				}
 			}
 		}
+		if receipt != nil && receipt.Phase == "complete" && safeData && !catalogPresent {
+			converted, err := convertedRollingReceipt(paths, receipt)
+			if err != nil {
+				result.EvidenceErrors = append(result.EvidenceErrors, "converted rolling receipt: "+err.Error())
+			}
+			if converted {
+				receipt = nil
+			}
+		}
 		if receipt != nil || catalogPresent || !safeMaintenance || result.Maintenance != nil || len(result.ActiveAttemptErrors) > 0 || len(result.Generations) > 0 || len(result.EvidenceErrors) > 0 {
 			result.EvidenceErrors = append(result.EvidenceErrors, pathErrors...)
 		}
@@ -362,7 +371,7 @@ func collectRollingStatus(ctx context.Context, nodeConfig string, nodes l1.NodeL
 			if !winner {
 				result.EvidenceErrors = append(result.EvidenceErrors, "completed rolling receipt: candidate primary is unverified")
 			}
-			if receipt.Promotion != nil && (receipt.Promotion.OperationID != receipt.OperationID || receipt.Promotion.CandidateGenerationID != receipt.Candidate.ID || receipt.PromotionResult == nil || receipt.ActivationReceiptID == "") {
+			if inconsistentRollingActivation(receipt) {
 				result.EvidenceErrors = append(result.EvidenceErrors, "completed rolling receipt: activation or committed promotion evidence is missing or inconsistent")
 			}
 		}
@@ -525,6 +534,10 @@ func collectRollingStatus(ctx context.Context, nodeConfig string, nodes l1.NodeL
 		return a.ID < b.ID
 	})
 	return result
+}
+
+func inconsistentRollingActivation(r *upgradeRollingReceipt) bool {
+	return r.Promotion != nil && (r.Promotion.OperationID != r.OperationID || r.Promotion.CandidateGenerationID != r.Candidate.ID || r.PromotionResult == nil || r.ActivationReceiptID == "")
 }
 
 func terminalRollingPhase(phase string) bool {
