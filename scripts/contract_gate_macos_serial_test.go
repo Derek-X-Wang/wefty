@@ -247,6 +247,14 @@ func TestContractGateMacOSProcessRule(t *testing.T) {
 		service   = "/System/Library/PrivateFrameworks/MapsSync.framework/mapssyncd"
 		simulator = "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/XPCServices/SimulatorTrampoline.xpc/Contents/MacOS/SimulatorTrampoline"
 	)
+	// Written out again so that a changed or widened entry fails here.
+	extensions := []string{
+		"/System/Applications/Calendar.app/Contents/Extensions/CalendarIntentsExtension.appex/Contents/MacOS/CalendarIntentsExtension",
+		"/System/Applications/Messages.app/Contents/Extensions/MessagesActionExtension.appex/Contents/MacOS/MessagesActionExtension",
+		"/System/Applications/TV.app/Contents/PlugIns/TVCacheExtension.appex/Contents/MacOS/TVCacheExtension",
+		"/System/Applications/Music.app/Contents/PlugIns/MusicCacheExtension.appex/Contents/MacOS/MusicCacheExtension",
+		"/System/Applications/Mail.app/Contents/PlugIns/MailCacheDelete.appex/Contents/MacOS/MailCacheDelete",
+	}
 	apple := macOSProcessAt(macOSOther, service)
 	reused, restarted, moved, unreadable, unnamed := apple, apple, apple, apple, apple
 	reused.Birth = []int{macOSProcessBirth + 1}
@@ -254,12 +262,13 @@ func TestContractGateMacOSProcessRule(t *testing.T) {
 	moved.Coalition = []int{macOSOther, macOSSegment}
 	unreadable.Coalition = nil
 	unnamed.Path = nil
-	for _, test := range []struct {
+	type ruleCase struct {
 		name    string
 		process macOSProcess
 		file    map[string]any
 		want    string // empty when the process is proven harmless
-	}{
+	}
+	cases := []ruleCase{
 		{name: "launchd service", process: apple},
 		{name: "libexec service", process: macOSProcessAt(macOSOther, "/usr/libexec/tipsd")},
 		{name: "launchd ssh-agent", process: macOSProcessAt(macOSOther, "/usr/bin/ssh-agent")},
@@ -285,7 +294,22 @@ func TestContractGateMacOSProcessRule(t *testing.T) {
 		{name: "unreadable coalition", process: unreadable, want: "unreadable"},
 		{name: "unreadable path", process: unnamed, want: "unreadable"},
 		{name: "already gone", process: macOSProcess{}, want: "unreadable"},
-	} {
+		{name: "unlisted file in a listed bundle", process: macOSProcessAt(macOSOther, extensions[0]+"-helper"), want: "not-apple-service"},
+		{name: "unlisted system app", process: macOSProcessAt(macOSOther, "/System/Applications/Mail.app/Contents/MacOS/Mail"), want: "not-apple-service"},
+		{name: "copy of a listed bundle", process: macOSProcessAt(macOSOther, "/private/tmp/wefty-ci.x"+extensions[0]), want: "not-apple-service"},
+	}
+	for _, path := range extensions {
+		listed, name := macOSProcessAt(macOSOther, path), filepath.Base(path)
+		cases = append(cases,
+			ruleCase{name: name, process: listed},
+			ruleCase{name: name + " from a test", process: macOSProcessAt(macOSSegment, path), want: "segment-owned"},
+			ruleCase{name: name + " unprotected", process: listed, file: map[string]any{"flags": 0}, want: "not-apple-service"},
+			ruleCase{name: name + " not root-owned", process: listed, file: map[string]any{"owner": 501}, want: "not-apple-service"},
+			ruleCase{name: name + " writable", process: listed, file: map[string]any{"mode": 0o100775}, want: "not-apple-service"},
+			ruleCase{name: name + " resolves elsewhere", process: listed, file: map[string]any{"resolved": "/private/tmp/helper"}, want: "not-apple-service"},
+		)
+	}
+	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
 			root := t.TempDir()
 			files := map[string]any{}

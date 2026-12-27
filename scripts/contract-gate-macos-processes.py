@@ -32,7 +32,16 @@ SYSTEM_SERVICE_ROOTS = (
     "/System/iOSSupport/System/Library/",
     "/usr/libexec/",
 )
-SYSTEM_SERVICE_FILES = ("/usr/bin/ssh-agent",)
+# Exact files only: the app extensions are those seen left over in
+# macos-contract jobs 161219677632 and 161223701422.
+SYSTEM_SERVICE_FILES = (
+    "/usr/bin/ssh-agent",
+    "/System/Applications/Calendar.app/Contents/Extensions/CalendarIntentsExtension.appex/Contents/MacOS/CalendarIntentsExtension",
+    "/System/Applications/Messages.app/Contents/Extensions/MessagesActionExtension.appex/Contents/MacOS/MessagesActionExtension",
+    "/System/Applications/TV.app/Contents/PlugIns/TVCacheExtension.appex/Contents/MacOS/TVCacheExtension",
+    "/System/Applications/Music.app/Contents/PlugIns/MusicCacheExtension.appex/Contents/MacOS/MusicCacheExtension",
+    "/System/Applications/Mail.app/Contents/PlugIns/MailCacheDelete.appex/Contents/MacOS/MailCacheDelete",
+)
 # Installed with Xcode, outside the protected system volume.
 _SIMULATOR = "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/XPCServices/"
 SIMULATOR_SERVICE_FILES = tuple(
