@@ -27,6 +27,10 @@ installation role. The contracts hold the full detail:
 >
 > Do not tear a fleet machine down by hand during this run. Stop and ask.
 
+> **Linux control plane:** use only
+> [the early path](#linux-control-plane-early-path-only). The stages and drills
+> in this runbook are written for a control-plane Mac.
+
 ## Plan
 
 | Stage | Machines | What you get |
@@ -1055,6 +1059,282 @@ devices in the admin console. Do not delete its folders by hand. See section 6.
 | Hand teardown of a fleet machine | No procedure. Stop and ask. |
 
 <!-- src: cmd/wefty/setup_fleet_guard.go; cmd/wefty/setup_remove.go; cmd/wefty/setup_fleet.go -->
+
+## Linux control plane: early path only
+
+This path sets up a Linux control plane and joins one Mac. It ends at doctor
+and status. It was checked against source only: `--help` on a fresh build,
+hosted CI for this text and every command below are NOT-RUN. It is not full
+acceptance of issue #1743 or #903.
+
+**Do not continue into other parts of this runbook** unless a step here names
+them. These are deferred and not tested for this Linux path: custom fault
+drills, reboot, upgrades, Stage 2 (converting an existing Mac), removing any
+identity, device or folder, and changing the live network policy.
+
+If any step does not show its Success result, **stop** and ask the owner. Do
+not tear anything down. Control-plane setup and the join cannot be undone with
+a wefty command.
+
+In this path, `CUTOVER` is an absolute path (it starts with `/`) on each
+machine. Some commands use it after a `cd`.
+
+### L1. Preconditions
+
+All must be true before you make a key or run setup:
+
+1. The owner has explicitly authorized this Linux machine, this Mac, the
+   account on each and the private network account.
+2. Both machines and accounts are dedicated to this fleet. They hold no other
+   work, no sensitive data and no tool logins or env files.
+3. The network policy for `tag:wefty-control`, `tag:wefty-client` and
+   `tag:wefty-agent` is already in place under its own authorization.
+4. Network isolation has been verified. An allow-all rule defeats isolation.
+   This runbook has no verification step and changes no policy. Without that
+   verification, stop here.
+5. Each account is a dedicated service account, and the environment that its
+   wefty services will inherit has been separately verified to hold no `GIT_*`
+   setting. A clean login shell does not prove this. A command from a Run
+   inherits the node agent's environment, including Git overrides. This runbook
+   has no verification step for it. Without that verification, stop here: the
+   built-in smoke run is a shell script.
+
+Until that boundary is proven, submit no Git-backed or shell workload to either
+Node, including `wefty exec`. The shell cleanup below does not clean a service
+environment and is not isolation.
+
+### L2. Check each machine
+
+1. **Where:** the Linux machine. Do the checks in step 0.6 under "A Linux
+   joining machine", but do not run `loginctl enable-linger` from there unless
+   the owner has authorized that change separately. If it prints `Linger=no`
+   without that authorization, stop. **Success:** as written there, including
+   `Linger=yes`.
+2. **Where:** the Mac. Do step 1 under "The control-plane Mac" in step 0.6: no
+   older wefty install. **Success:** as written there. An existing install
+   means conversion, which is deferred.
+3. **Where:** each machine, in a new login shell:
+
+   ```sh
+   env | grep -E '^(WEFTY_|TS_)' | cut -d= -f1 | grep . || echo "clean"
+   env | grep -E '^GIT_' | cut -d= -f1 | grep . || echo "no GIT_ names"
+   ls -ld ~/.claude ~/.claude/skills ~/.claude/skills/wefty \
+     ~/.claude/skills/wefty/SKILL.md \
+     ~/.agents ~/.agents/skills ~/.agents/skills/wefty \
+     ~/.agents/skills/wefty/SKILL.md 2>&1
+   command -v git
+   git --version
+   ```
+
+   **Success:** `clean`; neither `SKILL.md` exists; no listed path is a
+   symbolic link; `git` has a path and is version 2.32 or newer. Setup writes
+   the wefty skill to both `SKILL.md` paths and can replace a file there. An
+   existing file or a link may be the owner's own: leave it and stop.
+
+   The build and setup blocks below remove every `GIT_*` variable from their
+   own shell. If a listed `GIT_*` name is there to isolate or restrict the
+   account, do not remove it: stop and ask. The blocks also stop on Git older
+   than 2.32, which does not support `GIT_CONFIG_GLOBAL`.
+
+### L3. Build one set of binaries
+
+1. **Where:** the build machine. Do step 0.3, item 1, for all three machines'
+   CPU types (build machine, Linux, Mac).
+2. **Where:** the build machine, in a new shell used only for this build.
+   First do the `GIT_*` name check and `git --version` from L2, item 3, with
+   the same rules. Then:
+
+   ```sh
+   for v in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+   if env | grep -q '^GIT_' ||
+     ! git --version | awk '{split($3,v,"."); ok=(v[1]>2||(v[1]==2&&v[2]>=32))} END{exit !ok}'
+   then
+     echo "STOP: Git settings or version"
+   else
+     export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+     git clone https://github.com/Derek-X-Wang/wefty.git CUTOVER/src &&
+       cd CUTOVER/src && git rev-parse HEAD
+   fi
+   ```
+
+   **Success:** one commit hash. Record it as `COMMIT`. This replaces step 0.3,
+   item 2.
+3. **Where:** the build machine, same shell, only after item 2 succeeded. Build
+   both sets here instead of step 0.3, item 3, which does not set `GOOS`. A
+   Linux control plane needs all four binaries. Set each `GOARCH` from item 1
+   (the example is an `x86_64` Linux machine and an `arm64` Mac):
+
+   ```sh
+   cd CUTOVER/src &&
+   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false \
+     -ldflags="-X main.version=$(git rev-parse HEAD)" \
+     -o CUTOVER/linux/ ./cmd/wefty ./cmd/wefty-l1 ./cmd/wefty-l3 ./cmd/wefty-agent &&
+   CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -buildvcs=false \
+     -ldflags="-X main.version=$(git rev-parse HEAD)" \
+     -o CUTOVER/darwin/ ./cmd/wefty ./cmd/wefty-l1 ./cmd/wefty-l3 ./cmd/wefty-agent &&
+   for f in CUTOVER/{linux,darwin}/{wefty,wefty-l1,wefty-l3,wefty-agent}; do
+     go version -m "$f" | grep -E 'GOOS=|GOARCH='
+     shasum -a 256 "$f"
+   done
+   ```
+
+   **Success:** each of the eight files shows the `GOOS` and `GOARCH` of its
+   target machine. Record the eight checksums. This record is the trusted list
+   for item 5.
+4. Copy each set to its machine by a private channel.
+5. **Where:** the Linux machine, then the Mac. Check the four staged files by
+   name before you change or run any of them. Take `COMMIT` and each `SUM_*`
+   (the 64-character checksum) from the build machine's record, not from the
+   copied files. On Linux, with `x86_64` as the example:
+
+   ```sh
+   (
+     set -eu
+     dir=CUTOVER/linux
+     case $dir in /*) ;; *) echo "STOP: path is not absolute"; exit 1 ;; esac
+     cd -- "$dir"
+     [ "$(uname -m)" = x86_64 ] || { echo "STOP: CPU type"; exit 1; }
+     for b in wefty wefty-l1 wefty-l3 wefty-agent; do
+       [ -f "$b" ] && [ ! -L "$b" ] || { echo "STOP: $b"; exit 1; }
+     done
+     want='SUM_WEFTY  wefty
+   SUM_L1  wefty-l1
+   SUM_L3  wefty-l3
+   SUM_AGENT  wefty-agent'
+     got=$(sha256sum wefty wefty-l1 wefty-l3 wefty-agent)
+     [ "$got" = "$(printf '%s\n' "$want" | sed 's/^ *//')" ] ||
+       { echo "STOP: checksum"; exit 1; }
+     chmod 755 wefty wefty-l1 wefty-l3 wefty-agent
+     for b in wefty wefty-l1 wefty-l3 wefty-agent; do
+       [ "$(./"$b" --version)" = COMMIT ] || { echo "STOP: version $b"; exit 1; }
+     done
+     echo "staged files OK"
+   )
+   ```
+
+   On the Mac, use `CUTOVER/darwin`, its CPU type, its four checksums and
+   `shasum -a 256`.
+
+   **Success:** `staged files OK` on each machine. Do not run a staged file on
+   a machine that did not print it.
+
+### L4. Set up the Linux control plane (one-way)
+
+1. **Where:** the admin console. Make the four control-plane keys as in step
+   0.5. The four rows marked for the control-plane Mac apply to Linux too.
+2. **Where:** the Linux machine, in a fresh SSH login, as the service account:
+
+   ```sh
+   printf 'cp-%s\n' "$(openssl rand -hex 4)"
+   ```
+
+   Then, in the same shell:
+
+   ```sh
+   (
+     for v in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+     if env | grep -qE '^(GIT_|WEFTY_|TS_)' ||
+       ! git --version | awk '{split($3,v,"."); ok=(v[1]>2||(v[1]==2&&v[2]>=32))} END{exit !ok}'
+     then
+       echo "STOP: environment or Git version"; exit 1
+     fi
+     CUTOVER/linux/wefty setup --role control-plane --node-id CP_NODE_ID
+     echo "exit $?"
+   )
+   ```
+
+   Use the printed value as `CP_NODE_ID`. Check that the coordinator line says
+   `default`, then paste each key only at its own no-echo prompt. Record the
+   `exit` number. The report prints the join code on this screen: do not
+   redirect or copy the report into a log, note or chat.
+
+   **Success:** exit 0; every readiness line `VERIFIED`, including
+   `L1 → L3 direction`, `L3 → L1 direction` and `smoke run`; a
+   `Join code (non-secret):` line; and a `Linux logout survival:` note that says
+   the services survive logout. If a direction line says `NOT-RUN`, record it
+   as `NOT-RUN` with its reason. It is not a pass.
+
+   The built-in smoke run is a fixed `true` script, pinned to this Node. It
+   sends none of your files.
+3. **Where:** the Linux machine. Run `~/.local/bin/wefty doctor`, then
+   `echo "exit $?"`.
+   **Success:** exit 0. Record both direction lines as printed. Checks that need
+   a second machine stay `NOT-RUN`.
+
+### L5. Join the first Mac (one-way)
+
+1. **Where:** the admin console. Make the two joining keys as in step 0.5.
+2. **Know where the join code goes.** It holds no key or credential, but
+   handle it with care:
+   - The Linux setup report prints it.
+   - On the Mac it is a command argument, so the process list can show it while
+     setup runs.
+   - Setup keeps it in its private record,
+     `~/.config/wefty/fleet-setup.json` (mode `0600`), and keeps that file after
+     it finishes. The same account and an administrator can read it. Leave the
+     file in place.
+
+   Only the operator whom the owner authorized handles the code. Do not record
+   it or copy it into a note, log or chat.
+3. **Where:** the Mac, in a new Terminal window, as the service account. The
+   block checks this shell before it reads the code. It waits without showing
+   what you type: paste the join code and press Return.
+
+   ```sh
+   (
+     for v in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+     if env | grep -qE '^(GIT_|WEFTY_|TS_)' ||
+       ! git --version | awk '{split($3,v,"."); ok=(v[1]>2||(v[1]==2&&v[2]>=32))} END{exit !ok}'
+     then
+       echo "STOP: environment or Git version"; exit 1
+     fi
+     printf 'join code: '
+     read -rs JOIN_CODE || exit 1
+     echo
+     CUTOVER/darwin/wefty setup --role join --join-code "$JOIN_CODE"
+     echo "exit $?"
+   )
+   ```
+
+   This check keeps the default coordinator: `TS_CONTROL_URL` is unset here.
+   Before you run it, also confirm that the Linux setup said
+   `Join keys will go to coordinator: default`. Do not add `--coordinator-url`
+   or `--control-url`. The parentheses keep `JOIN_CODE` inside a subshell, so
+   the variable is gone when the block ends, also after an error. That does not
+   remove the code from the setup record.
+
+   Do not use `--with-person` or `--convert-plain`. Before you paste a join key,
+   check that the coordinator line says `default`.
+
+   **Success:** exit 0, `Installation role: join`, every readiness line
+   `VERIFIED`, including `L1 → L3 direction`, `L3 → L1 direction` and
+   `smoke run`, and `This machine is node JOIN_NODE_ID.` Record a `NOT-RUN`
+   direction line as in L4.
+4. **Where:** the Mac. Run `~/.local/bin/wefty doctor`, then `echo "exit $?"`.
+   **Success:** exit 0. Record both direction lines as printed. Doctor checks
+   sleep and FileVault only on a control-plane Mac, so both are `NOT-RUN` for
+   this joined Mac.
+5. **Where:** the Linux machine. Run `~/.local/bin/wefty status`, then
+   `echo "exit $?"`.
+   **Success:** exit 0; two Nodes, both `alive`, claims `enabled`, the same
+   `AGENT VERSION` (`COMMIT`); `AUTO-ADMITTED` is `false` for the control
+   plane and `true` for the Mac.
+6. **Where:** the admin console. Revoke any unused key from this run.
+
+### L6. Record and stop
+
+Write a short summary with no keys, join code, host names or network names:
+
+- `COMMIT`, and the result of the architecture, version and checksum
+  comparison in L3;
+- for both Linux and the Mac: the actual setup and doctor exit codes, the
+  readiness lines, both direction lines and the smoke result;
+- the status exit code and result.
+
+Write `NOT-RUN` for any of these that you do not have. Also mark as `NOT-RUN`
+the joined Mac's sleep and FileVault checks, every policy line that doctor
+leaves `NOT-RUN`, and everything listed as deferred above. This path ends
+here.
 
 ## Evidence to record
 
