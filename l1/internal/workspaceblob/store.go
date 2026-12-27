@@ -153,7 +153,7 @@ func (s *Store) putObject(kind string, ref ObjectRef, src io.Reader) (err error)
 	// As in durable.CreateFile, linking a synced staging file cannot overwrite
 	// another writer's object. The link is entirely within this Workspace.
 	if err := dir.Link(stage, name); errors.Is(err, fs.ErrExist) {
-		return s.read(dir, kind, ref, io.Discard)
+		return s.read(dir, kind, ref, io.Discard, nil)
 	} else if err != nil {
 		return err
 	}
@@ -193,10 +193,14 @@ func (s *Store) getObject(kind string, ref ObjectRef, dst io.Writer) error {
 		return err
 	}
 	defer dir.Close()
-	return s.read(dir, kind, ref, dst)
+	return s.read(dir, kind, ref, dst, nil)
 }
 
-func (s *Store) read(dir *os.Root, kind string, ref ObjectRef, dst io.Writer) error {
+// A non-nil confirmStoredBytes opts into durability confirmation, with a
+// remaining budget for compressed file bytes. Ordinary reads retain their
+// existing error behavior. Confirmation owns the verified file descriptor
+// through both Sync and Close.
+func (s *Store) read(dir *os.Root, kind string, ref ObjectRef, dst io.Writer, confirmStoredBytes *int64) (err error) {
 	name := ref.OID[2:]
 	info, err := dir.Lstat(name)
 	if err != nil {
@@ -209,7 +213,15 @@ func (s *Store) read(dir *os.Root, kind string, ref ObjectRef, dst io.Writer) er
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer func() {
+		if confirmStoredBytes != nil && err == nil {
+			err = syncConfirmedFile(file)
+		}
+		closeErr := file.Close()
+		if confirmStoredBytes != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
 	held, err := file.Stat()
 	if err != nil {
 		return err
@@ -217,13 +229,24 @@ func (s *Store) read(dir *os.Root, kind string, ref ObjectRef, dst io.Writer) er
 	if !os.SameFile(info, held) {
 		return fmt.Errorf("%w: object changed during open", ErrIntegrity)
 	}
+	if confirmStoredBytes != nil {
+		if held.Size() > *confirmStoredBytes {
+			return fmt.Errorf("%w: confirmation stored byte limit exceeded", ErrInvalid)
+		}
+		*confirmStoredBytes -= held.Size()
+	}
 	// A ByteReader prevents zlib from consuming bytes after the stream.
 	buffered := bufio.NewReader(file)
 	compressed, err := zlib.NewReader(buffered)
 	if err != nil {
 		return fmt.Errorf("%w: zlib header: %w", ErrIntegrity, err)
 	}
-	defer compressed.Close()
+	defer func() {
+		closeErr := compressed.Close()
+		if confirmStoredBytes != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
 	want := ref.header(kind)
 	header := make([]byte, len(want))
 	if _, err := io.ReadFull(compressed, header); err != nil || !bytes.Equal(header, want) {

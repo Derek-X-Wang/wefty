@@ -47,9 +47,10 @@ type TreeEntry struct {
 // Git fsck also checks metadata object types and contents (for example,
 // .gitmodules and .gitattributes). Full fsck compatibility requires a separate
 // pre-ingestion check of the complete tree and its reachable objects.
-// The caller must establish successful Put/PutTree publication for all reachable
-// objects before committing a version. Reading a child is not proof of durable
-// publication. Future pruning and publication must share the Workspace lock.
+// Before committing a version, the caller must establish durable publication
+// of every reachable object (for example, with ConfirmTree). Reading a child
+// is not proof of durable publication. Future pruning and publication must
+// share the Workspace lock.
 func (s *Store) PutTree(entries []TreeEntry, references map[string]ObjectRef) (Tree, error) {
 	body, err := encodeTree(s.format, entries)
 	if err != nil {
