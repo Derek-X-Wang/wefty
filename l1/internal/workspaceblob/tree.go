@@ -173,7 +173,7 @@ func validateTree(format ObjectFormat, entries []TreeEntry) (int, error) {
 		}
 		name := entry.Name
 		if len(name) == 0 || len(name) > maxTreeName || strings.ContainsAny(name, "/\x00") ||
-			name == "." || name == ".." || strings.EqualFold(name, ".git") {
+			name == "." || name == ".." || reservedTreeName(name, entry.Mode) {
 			return 0, fmt.Errorf("%w: invalid tree name", ErrInvalid)
 		}
 		if len(entry.OID) != oidSize*2 || !lowerHexPattern.MatchString(entry.OID) ||
@@ -195,6 +195,65 @@ func validateTree(format ObjectFormat, entries []TreeEntry) (int, error) {
 		}
 	}
 	return size, nil
+}
+
+// Git fsck checks filesystem aliases of .git on every platform, plus
+// symlinks to special metadata names. Compare these aliases only for refusal;
+// accepted names retain their exact bytes. See Git v2.52 fsck.c, path.c and
+// utf8.c. General filesystem collisions belong to materialization.
+func reservedTreeName(name string, mode TreeMode) bool {
+	// Git also stops its HFS+ comparison at malformed UTF-8.
+	hfsName, _, _ := strings.Cut(strings.ToValidUTF8(name, "\x00"), "\x00")
+	// HFS+ ignores these code points in the reserved names.
+	hfs := strings.ToLower(strings.Map(func(r rune) rune {
+		if r >= '\u200c' && r <= '\u200f' || r >= '\u202a' && r <= '\u202e' ||
+			r >= '\u206a' && r <= '\u206f' || r == '\ufeff' {
+			return -1
+		}
+		return r
+	}, hfsName))
+	if hfs == ".git" || mode == Symlink && gitMetadataName(hfs) {
+		return true
+	}
+	// NTFS also treats backslashes as separators, trims trailing dots and
+	// spaces, and supports alternate streams and short filename aliases.
+	for _, part := range strings.Split(name, `\`) {
+		base, _, _ := strings.Cut(part, ":")
+		base = strings.ToLower(strings.TrimRight(base, " ."))
+		if base == ".git" || base == "git~1" || mode == Symlink &&
+			(gitMetadataName(base) || gitMetadataShortName(base)) {
+			return true
+		}
+	}
+	return false
+}
+
+func gitMetadataName(name string) bool {
+	switch name {
+	case ".gitmodules", ".gitignore", ".gitattributes", ".mailmap":
+		return true
+	}
+	return false
+}
+
+func gitMetadataShortName(name string) bool {
+	prefix, digits, ok := strings.Cut(name, "~")
+	if !ok || len(name) != 8 || len(prefix) > 6 || len(digits) == 0 ||
+		digits[0] == '0' || strings.Trim(digits, "0123456789") != "" {
+		return false
+	}
+	if len(prefix) == 6 && len(digits) == 1 && digits[0] <= '4' {
+		switch prefix {
+		case "gitmod", "gitign", "gitatt", "mailma":
+			return true
+		}
+	}
+	for _, hashed := range []string{"gi7eba", "gi250a", "gi7d29", "maba30"} {
+		if strings.HasPrefix(hashed, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // Git orders a directory as though its name ended in '/', and other entries

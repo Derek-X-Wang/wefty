@@ -151,6 +151,45 @@ func TestTreeRejectsInvalidEntries(t *testing.T) {
 	}
 }
 
+func TestTreeRejectsGitReservedAliases(t *testing.T) {
+	oid := reference(SHA1, "x").OID
+	for _, entry := range []TreeEntry{
+		{Name: ".git.", Mode: File, OID: oid},
+		{Name: ".GIT ", Mode: Directory, OID: oid},
+		{Name: ".g\u200cit", Mode: File, OID: oid},
+		{Name: ".git\xff", Mode: File, OID: oid},
+		{Name: "git~1", Mode: File, OID: oid},
+		{Name: `a\.git`, Mode: File, OID: oid},
+		{Name: ".git:stream", Mode: File, OID: oid},
+		{Name: ".gitmodules", Mode: Symlink, OID: oid},
+		{Name: ".gitmodules\xff", Mode: Symlink, OID: oid},
+		{Name: ".GitIgnore.", Mode: Symlink, OID: oid},
+		{Name: ".gitattributes\ufeff", Mode: Symlink, OID: oid},
+		{Name: ".mailmap", Mode: Symlink, OID: oid},
+		{Name: "GITMOD~2", Mode: Symlink, OID: oid},
+		{Name: "gi7eba~1", Mode: Symlink, OID: oid},
+	} {
+		if _, err := encodeTree(SHA1, []TreeEntry{entry}); !errors.Is(err, ErrInvalid) {
+			t.Errorf("reserved entry %+v encoded: %v", entry, err)
+		}
+		if _, err := decodeTree(SHA1, rawTreeEntry(string(entry.Mode), entry.Name, oid)); !errors.Is(err, ErrInvalid) {
+			t.Errorf("reserved entry %+v decoded: %v", entry, err)
+		}
+	}
+	// Ordinary metadata files, raw backslashes and 255-byte names are valid.
+	for _, name := range []string{".gitignore", `.git-notes`, `raw\name`, strings.Repeat("x", maxTreeName)} {
+		entry := TreeEntry{Name: name, Mode: File, OID: oid}
+		body, err := encodeTree(SHA1, []TreeEntry{entry})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := decodeTree(SHA1, body)
+		if err != nil || !slices.Equal(got, []TreeEntry{entry}) {
+			t.Fatalf("valid entry round-trip %+v: %v, %v", entry, got, err)
+		}
+	}
+}
+
 func TestTreeRejectsMalformedBodies(t *testing.T) {
 	oid := reference(SHA1, "x").OID
 	valid := rawTreeEntry(string(File), "a", oid)
