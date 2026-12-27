@@ -479,6 +479,14 @@ historical authority.
 
 Forward setup removes the old active profile and plain receipt, retires the old
 claim receipt without replaying it against the fleet, and records `joining`.
+Before the join stage, conversion sets its own configuration folder to `0700`,
+the mode fleet doctor requires, because plain setup keeps the mode of a folder
+that already existed. Every folder from home to this one must be a real
+directory, and the opened folder must belong to the user; otherwise conversion
+stops, changes no mode and can resume. It changes no parent folder, file or
+other installation folder. This happens only after the history boundary, so a
+pre-history rollback keeps the original mode, and each forward resume repeats
+it.
 It then uses the existing join stage: node agent → client → optional person,
 each saved before the next enrolment; peer verification; complete profile;
 role receipt; then node agent and client service activation. No old L1/L3

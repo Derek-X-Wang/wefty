@@ -710,6 +710,13 @@ func runPlainConversion(ctx context.Context, host setupHost, request setupReques
 			return report, err
 		}
 	}
+	// Joining publishes a private installation, but plain setup keeps the mode of
+	// a folder that already existed. Narrow it only here: before the history
+	// boundary a rollback must leave the plain install as it was, and every
+	// forward resume repeats this step.
+	if err := makeConversionConfigPrivate(root, paths.configRel, os.Geteuid()); err != nil {
+		return report, err
+	}
 	// Stop does not remove definitions after commit: the node now belongs to join.
 	request.nodeID = record.NodeID
 	request.convertPlain = false
@@ -718,6 +725,55 @@ func runPlainConversion(ctx context.Context, host setupHost, request setupReques
 		resultErr = upgradeGenerationStore(host, paths, op).FinishMaintenance()
 	}
 	return report, resultErr
+}
+
+// makeConversionConfigPrivate changes only wefty's own configuration folder.
+// name is already spelled without links, so a link anywhere below the held home
+// folder is a later replacement. The mode changes only through the descriptor
+// whose owner was checked; parents and contents stay unchanged.
+func makeConversionConfigPrivate(root *os.Root, name string, uid int) error {
+	held := root
+	for _, component := range strings.Split(name, string(filepath.Separator)) {
+		before, err := held.Lstat(component)
+		if err != nil {
+			return err
+		}
+		if !before.IsDir() {
+			return errors.New("conversion configuration folder and its parents must be real directories; restore them, then resume conversion")
+		}
+		next, err := held.OpenRoot(component)
+		if err != nil {
+			return err
+		}
+		defer next.Close()
+		opened, err := next.Stat(".")
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(before, opened) {
+			return errors.New("conversion configuration folder changed during inspection; resume conversion")
+		}
+		held = next
+	}
+	folder, err := held.Open(".")
+	if err != nil {
+		return err
+	}
+	defer folder.Close()
+	info, err := folder.Stat()
+	if err != nil {
+		return err
+	}
+	if !setupFolderOwnedBy(info, uid) {
+		return errors.New("conversion configuration folder belongs to another user; restore its owner, then resume conversion")
+	}
+	if info.Mode().Perm() == 0700 {
+		return nil
+	}
+	if err := folder.Chmod(0700); err != nil {
+		return err
+	}
+	return folder.Sync()
 }
 
 func stopPlainConversion(ctx context.Context, host setupHost, r *plainConversion, steps ...func(string) error) error {
