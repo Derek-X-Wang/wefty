@@ -1,7 +1,8 @@
 // Package workspaceblob implements the L1 Workspace's Git loose blobs and
 // trees. An L1 caller must first authorize the exact Workspace and obtain its fixed object
-// format from authoritative metadata. This package neither provisions Workspaces
-// nor grants read or write authority.
+// format from authoritative metadata. This package makes only the private
+// directory of a new Workspace (Create); it neither publishes Workspaces nor
+// grants read or write authority.
 //
 // The Workspace design (docs/research/2026-12-26-workspace-design.md) keeps
 // whole file trees in L1, with a separate store per Workspace and manual v1
@@ -84,6 +85,31 @@ func Open(dataDir, workspaceID string, format ObjectFormat) (*Store, error) {
 		return nil, err
 	}
 	defer workspaces.Close()
+	root, err := openDirectory(workspaces, workspaceID, false)
+	if err != nil {
+		return nil, err
+	}
+	return &Store{root: root, format: format}, nil
+}
+
+// Create makes the directory of a new, unpublished Workspace in data, the open
+// private root that L1 has proved it owns, and binds a store to it. The
+// workspaces directory must already be durable. An existing Workspace directory
+// is an fs.ErrExist error and is never adopted, so on success the caller is the
+// only owner of workspaceID until it publishes that ID. Create syncs the new
+// directory's entry; nothing here removes the directory if publication fails.
+func Create(data *os.Root, workspaceID string, format ObjectFormat) (*Store, error) {
+	if !workspaceIDPattern.MatchString(workspaceID) || (format != SHA1 && format != SHA256) {
+		return nil, ErrInvalid
+	}
+	workspaces, err := openDirectory(data, "workspaces", false)
+	if err != nil {
+		return nil, err
+	}
+	defer workspaces.Close()
+	if err := durable.Mkdir(workspaces, workspaceID, 0700); err != nil {
+		return nil, err
+	}
 	root, err := openDirectory(workspaces, workspaceID, false)
 	if err != nil {
 		return nil, err

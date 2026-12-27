@@ -36,9 +36,21 @@ var (
 //
 // L1 must already have durably provisioned the Workspace directory and its
 // ancestors. It must hold the future Workspace lock against pruning, removal
-// and mutation through confirmation and the version transaction. This method
-// relies on the private, immutable loose-object layout; it does not implement
-// those lifecycle operations. A nil error means all reachable objects passed
+// and mutation through confirmation and the version transaction. Only exclusive
+// ownership of an unpublished Workspace is equivalent to that lock. It requires
+// all of the following, from Create until the outcome of the transaction that
+// publishes the Workspace is known:
+//   - Create made the directory for a fresh random ID, so no earlier owner exists;
+//   - only the creating call uses this Store, and it gives the ID to nobody;
+//   - no committed row names the ID;
+//   - pruning, removal and startup cleanup leave a directory with no committed
+//     Workspace row alone, because a live creator may own it. A cleaner that
+//     wants such directories must first exclude every creator.
+//
+// A published Workspace always needs the lock.
+//
+// This method relies on the private, immutable loose-object layout; it does
+// not implement those lifecycle operations. A nil error means all reachable objects passed
 // verification and the file and directory syncs below the provisioned root
 // succeeded. As with durable.SyncDir, storage must honor the platform's sync
 // guarantees (Go on Darwin can fall back to fsync if F_FULLFSYNC is unsupported).

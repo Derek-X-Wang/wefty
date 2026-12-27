@@ -28,6 +28,8 @@ type readModel interface {
 	proveHostBootSession(context.Context, string, string, string) error
 	proveServiceBinding(context.Context, string, string, ServiceBindingProofRequest) (bool, error)
 	concurrentSubmit(context.Context, contract.JobSpec, string, JobOrigin, error) (Job, bool, error)
+	workspaceRootBinding(context.Context) (string, string, error)
+	workspaceCreation(context.Context, workspaceCreateRequest, string) (workspaceCreation, bool, error)
 	computerBackupsPage(context.Context, string, string, string, int) (BackupList, error)
 	computerViewComputerBackupOperationForKey(ctx context.Context, computerID, idempotencyKey string) (ComputerBackupOperationOutcome, error)
 	computerViewComputerBackupOperation(ctx context.Context, computerID, backupID string) (ComputerBackupOperationOutcome, error)

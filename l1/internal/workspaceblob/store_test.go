@@ -89,6 +89,43 @@ func compressedObject(t *testing.T, contents string) []byte {
 	return out.Bytes()
 }
 
+func TestCreateIsExclusive(t *testing.T) {
+	path := t.TempDir()
+	data, err := os.OpenRoot(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	if _, err := Create(data, workspaceA, SHA256); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("Create without a workspaces directory = %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(path, "workspaces"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := Create(data, workspaceA, SHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	const payload = "kept"
+	ref := reference(SHA256, payload)
+	if err := store.Put(ref, strings.NewReader(payload)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Create(data, workspaceA, SHA256); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("second Create = %v, want fs.ErrExist", err)
+	}
+	checkGet(t, store, ref, payload)
+	for _, id := range []string{"", "../escape", "workspace_1"} {
+		if _, err := Create(data, id, SHA256); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("Create(%q) = %v", id, err)
+		}
+	}
+	if _, err := Create(data, workspaceB, "md5"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Create with an unknown format = %v", err)
+	}
+}
+
 func TestWorkspaceIsolation(t *testing.T) {
 	data := t.TempDir()
 	a, pathA := openTestStore(t, data, workspaceA, SHA256)
