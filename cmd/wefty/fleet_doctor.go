@@ -188,9 +188,17 @@ func runFleetDoctor(ctx context.Context, host setupHost, options globalOptions, 
 			mode = 0755
 		}
 		info, err := root.Lstat(folder)
+		want := fmt.Sprintf("%04o", mode)
+		valid := err == nil && info.IsDir() && info.Mode().Perm() == mode
+		if host.goos == "darwin" && folder == paths.launchAgentsRel {
+			// This shared folder can predate setup with an owner-only mode. Setup
+			// keeps it, so that exact tighter mode is as good as setup's own.
+			want += ", or 0700 owned by you"
+			valid = valid || err == nil && info.IsDir() && info.Mode().Perm() == 0700 && setupFolderOwnedBy(info, host.euid)
+		}
 		severity, detail := "ok", "exists with expected mode"
-		if err != nil || !info.IsDir() || info.Mode().Perm() != mode {
-			severity, detail = "error", fmt.Sprintf("folder is missing, linked or has the wrong mode (want %04o)", mode)
+		if !valid {
+			severity, detail = "error", "folder is missing, linked or has the wrong mode (want "+want+")"
 		}
 		add("path:"+folder, severity, detail, "restore this folder and its owner permissions; rerun setup with the recorded role")
 	}
