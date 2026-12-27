@@ -1,5 +1,5 @@
-// Package workspaceblob implements the L1 Workspace's Git loose blobs. An L1
-// caller must first authorize the exact Workspace and obtain its fixed object
+// Package workspaceblob implements the L1 Workspace's Git loose blobs and
+// trees. An L1 caller must first authorize the exact Workspace and obtain its fixed object
 // format from authoritative metadata. This package neither provisions Workspaces
 // nor grants read or write authority.
 //
@@ -40,8 +40,8 @@ const (
 )
 
 var (
-	ErrInvalid   = errors.New("invalid Workspace blob reference or scope")
-	ErrIntegrity = errors.New("Workspace blob integrity check failed")
+	ErrInvalid   = errors.New("invalid Workspace object reference or scope")
+	ErrIntegrity = errors.New("Workspace object integrity check failed")
 
 	workspaceIDPattern = regexp.MustCompile(`^workspace_[0-9a-f]{32}$`)
 	lowerHexPattern    = regexp.MustCompile(`^[0-9a-f]+$`)
@@ -55,6 +55,9 @@ type Blob struct {
 	SHA256 string
 	Size   int64
 }
+
+// ObjectRef shares the blob reference representation for all loose objects.
+type ObjectRef = Blob
 
 // Store is bound to one existing, private L1 Workspace directory. Its methods
 // may run concurrently; callers must serialize Close with them and coordinate
@@ -90,13 +93,20 @@ func Open(dataDir, workspaceID string, format ObjectFormat) (*Store, error) {
 
 func (s *Store) Close() error { return s.root.Close() }
 
-func (s *Store) validate(blob Blob) error {
-	oidLength := sha256.Size * 2
-	if s.format == SHA1 {
-		oidLength = sha1.Size * 2
+func (format ObjectFormat) oidSize() int {
+	switch format {
+	case SHA1:
+		return sha1.Size
+	case SHA256:
+		return sha256.Size
+	default:
+		return 0
 	}
-	if blob.Size < 0 || len(blob.OID) != oidLength || !lowerHexPattern.MatchString(blob.OID) ||
-		len(blob.SHA256) != sha256.Size*2 || !lowerHexPattern.MatchString(blob.SHA256) {
+}
+
+func (s *Store) validate(ref ObjectRef) error {
+	if ref.Size < 0 || len(ref.OID) != s.format.oidSize()*2 || !lowerHexPattern.MatchString(ref.OID) ||
+		len(ref.SHA256) != sha256.Size*2 || !lowerHexPattern.MatchString(ref.SHA256) {
 		return ErrInvalid
 	}
 	return nil
@@ -106,19 +116,23 @@ func (s *Store) validate(blob Blob) error {
 // before publishing. Even a duplicate must supply valid bytes. A published
 // name is never replaced, including when its existing contents are corrupt.
 // The caller admits the upload against Workspace limits before calling Put.
-func (s *Store) Put(blob Blob, src io.Reader) (err error) {
+func (s *Store) Put(blob Blob, src io.Reader) error {
+	return s.putObject("blob", blob, src)
+}
+
+func (s *Store) putObject(kind string, ref ObjectRef, src io.Reader) (err error) {
 	if src == nil {
 		return ErrInvalid
 	}
-	if err := s.validate(blob); err != nil {
+	if err := s.validate(ref); err != nil {
 		return err
 	}
-	dir, err := s.objectDirectory(blob, true)
+	dir, err := s.objectDirectory(ref, true)
 	if err != nil {
 		return err
 	}
 	defer dir.Close()
-	name := blob.OID[2:]
+	name := ref.OID[2:]
 	// A unique, non-object name in the same directory allows atomic, exclusive
 	// publication. A process crash can leave this name for a future startup
 	// cleanup, but Get can never resolve it as an object.
@@ -133,24 +147,24 @@ func (s *Store) Put(blob Blob, src io.Reader) (err error) {
 			err = durable.SyncDir(dir)
 		}
 	}()
-	if err := s.writeStage(file, blob, src); err != nil {
+	if err := s.writeStage(file, kind, ref, src); err != nil {
 		return err
 	}
 	// As in durable.CreateFile, linking a synced staging file cannot overwrite
 	// another writer's object. The link is entirely within this Workspace.
 	if err := dir.Link(stage, name); errors.Is(err, fs.ErrExist) {
-		return s.read(dir, blob, io.Discard)
+		return s.read(dir, kind, ref, io.Discard)
 	} else if err != nil {
 		return err
 	}
 	return nil
 }
 
-func (s *Store) writeStage(file *os.File, blob Blob, src io.Reader) error {
+func (s *Store) writeStage(file *os.File, kind string, ref ObjectRef, src io.Reader) error {
 	compressed := zlib.NewWriter(file)
-	_, err := compressed.Write(blob.header())
+	_, err := compressed.Write(ref.header(kind))
 	if err == nil {
-		err = s.copyVerified(compressed, src, blob)
+		err = s.copyVerified(compressed, src, kind, ref)
 	}
 	err = errors.Join(err, compressed.Close())
 	if err == nil {
@@ -164,22 +178,26 @@ func (s *Store) writeStage(file *os.File, blob Blob, src io.Reader) error {
 // until Get returns nil; callers must discard it on error and publish only after
 // success. A missing object returns an error matching fs.ErrNotExist.
 func (s *Store) Get(blob Blob, dst io.Writer) error {
+	return s.getObject("blob", blob, dst)
+}
+
+func (s *Store) getObject(kind string, ref ObjectRef, dst io.Writer) error {
 	if dst == nil {
 		return ErrInvalid
 	}
-	if err := s.validate(blob); err != nil {
+	if err := s.validate(ref); err != nil {
 		return err
 	}
-	dir, err := s.objectDirectory(blob, false)
+	dir, err := s.objectDirectory(ref, false)
 	if err != nil {
 		return err
 	}
 	defer dir.Close()
-	return s.read(dir, blob, dst)
+	return s.read(dir, kind, ref, dst)
 }
 
-func (s *Store) read(dir *os.Root, blob Blob, dst io.Writer) error {
-	name := blob.OID[2:]
+func (s *Store) read(dir *os.Root, kind string, ref ObjectRef, dst io.Writer) error {
+	name := ref.OID[2:]
 	info, err := dir.Lstat(name)
 	if err != nil {
 		return err
@@ -206,12 +224,12 @@ func (s *Store) read(dir *os.Root, blob Blob, dst io.Writer) error {
 		return fmt.Errorf("%w: zlib header: %w", ErrIntegrity, err)
 	}
 	defer compressed.Close()
-	want := blob.header()
+	want := ref.header(kind)
 	header := make([]byte, len(want))
 	if _, err := io.ReadFull(compressed, header); err != nil || !bytes.Equal(header, want) {
-		return fmt.Errorf("%w: invalid blob header", ErrIntegrity)
+		return fmt.Errorf("%w: invalid object header", ErrIntegrity)
 	}
-	if err := s.copyVerified(dst, storedContent{compressed}, blob); err != nil {
+	if err := s.copyVerified(dst, storedContent{compressed}, kind, ref); err != nil {
 		return err
 	}
 	if _, err := buffered.ReadByte(); err != io.EOF {
@@ -231,45 +249,49 @@ func (r storedContent) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (blob Blob) header() []byte {
-	return []byte("blob " + strconv.FormatInt(blob.Size, 10) + "\x00")
+func (ref ObjectRef) header(kind string) []byte {
+	return []byte(kind + " " + strconv.FormatInt(ref.Size, 10) + "\x00")
 }
 
-func (s *Store) copyVerified(dst io.Writer, src io.Reader, blob Blob) error {
-	var object hash.Hash = sha256.New()
-	if s.format == SHA1 {
+func (format ObjectFormat) objectHash() hash.Hash {
+	if format == SHA1 {
 		// Git compatibility only. The independent raw SHA-256 is mandatory.
-		object = sha1.New()
+		return sha1.New()
 	}
-	object.Write(blob.header())
+	return sha256.New()
+}
+
+func (s *Store) copyVerified(dst io.Writer, src io.Reader, kind string, ref ObjectRef) error {
+	object := s.format.objectHash()
+	object.Write(ref.header(kind))
 	content := sha256.New()
-	n, err := io.Copy(io.MultiWriter(dst, object, content), io.LimitReader(src, blob.Size))
+	n, err := io.Copy(io.MultiWriter(dst, object, content), io.LimitReader(src, ref.Size))
 	if err != nil {
 		return err
 	}
-	if n != blob.Size {
-		return fmt.Errorf("%w: blob length mismatch", ErrIntegrity)
+	if n != ref.Size {
+		return fmt.Errorf("%w: object length mismatch", ErrIntegrity)
 	}
 	var extra [1]byte
 	if _, err := io.ReadFull(src, extra[:]); err != io.EOF {
 		if err != nil {
 			return err
 		}
-		return fmt.Errorf("%w: blob exceeds declared length", ErrIntegrity)
+		return fmt.Errorf("%w: object exceeds declared length", ErrIntegrity)
 	}
-	if hex.EncodeToString(object.Sum(nil)) != blob.OID || hex.EncodeToString(content.Sum(nil)) != blob.SHA256 {
-		return fmt.Errorf("%w: blob digest mismatch", ErrIntegrity)
+	if hex.EncodeToString(object.Sum(nil)) != ref.OID || hex.EncodeToString(content.Sum(nil)) != ref.SHA256 {
+		return fmt.Errorf("%w: object digest mismatch", ErrIntegrity)
 	}
 	return nil
 }
 
-func (s *Store) objectDirectory(blob Blob, create bool) (*os.Root, error) {
+func (s *Store) objectDirectory(ref ObjectRef, create bool) (*os.Root, error) {
 	objects, err := openDirectory(s.root, "objects", create)
 	if err != nil {
 		return nil, err
 	}
 	defer objects.Close()
-	return openDirectory(objects, blob.OID[:2], create)
+	return openDirectory(objects, ref.OID[:2], create)
 }
 
 // Each component is checked before it becomes a new root. In particular, a
