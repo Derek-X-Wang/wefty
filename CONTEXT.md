@@ -196,12 +196,14 @@ _Avoid_: ignored residue, projected inventory, leaked data
 **Movable**:
 Work whose placement policy may assign or reassign it to any tag-matching
 node because its inputs live entirely in the ledger.
+_(Planned)_ An input may also be a Workspace version.
 _Avoid_: stateless, floating
 
 **Pinned**:
 Work that depends on node-local state (a worktree, a handoff directory) and
 therefore carries a node tag. Cross-node child runs hand off through envelopes,
-never through local files.
+never through local files. _(Planned)_ A Workspace handoff is a second way; work
+that also needs node-local state stays Pinned.
 _Avoid_: sticky, affinity
 
 **Service binding**:
@@ -209,6 +211,58 @@ The current placement relationship between a durable service resource — a
 service Job or a Computer — and one Node. It is retained across payload
 restarts and admits no cross-node failover.
 _Avoid_: pin, affinity, ownership, permanent placement
+
+### Workspaces _(design draft; runtime support is planned)_
+
+**Workspace**:
+A named, durable file tree with history, kept by the control plane so that it
+can be read and changed while no Node is online. Compute works on a local copy;
+the control plane's copy is the authority. It holds files only. Processes, login
+state, and credentials are outside it, though a file can contain a secret.
+_Avoid_: Storage (a Computer's own disk), worktree or checkout (one local copy),
+handoff directory, volume, sandbox
+
+**Workspace version**:
+One immutable, complete state of a Workspace's files, with its parent version
+and the writer that made it. Removing an old version never changes a newer one.
+_Avoid_: snapshot, Backup, Git commit, revision, Storage generation
+
+**Workspace head**:
+The one Workspace version that new work starts from by default. Each move raises
+its revision, and a writer must name the revision it expects. An Attempt may move
+it only while it is the Job's live Attempt.
+_Avoid_: latest, main, tip
+
+**Workspace branch**:
+A named Workspace version kept beside the head, normally because its writer
+succeeded after the head had moved, or because its command failed. wefty never
+merges it; the caller makes it the head, copies it to a new Workspace, or drops it.
+_Avoid_: conflict copy, Git branch, fork (a new Workspace)
+
+**Attach** _(of a Workspace)_:
+To start fresh compute on the current Workspace head. The version is fixed when L1
+accepts the Job, and every Attempt of that Job uses it. Say "attach a Workspace"
+when the object is not clear: Storage generations and exec captures are also
+attached.
+_Avoid_: mount, resume, reconnect
+
+**Resume** _(of a Workspace)_:
+To continue paused compute on the Workspace version it paused on, under a new
+Attempt with fresh authority. If the head has moved, its result becomes a
+Workspace branch. A Restartable Job does not resume; it starts a fresh Attempt.
+_Avoid_: attach, restart, restore, live migration
+
+**Workspace handoff**:
+Moving work between computes by committing a Workspace version and starting fresh
+compute from exactly that version, even if the head has moved since. Files move;
+processes, logins, Attempts, and authority do not. A person or caller directs it;
+it is never automatic failover.
+_Avoid_: bare "handoff" where the handoff directory could be meant, migration,
+failover, Custody export
+
+A Computer stays Pinned and keeps its own Storage. Files copied from a Workspace
+into a Computer belong to that Computer's Storage and Backups, so removing the
+Workspace does not remove them.
 
 ### Agent computers and storage
 
