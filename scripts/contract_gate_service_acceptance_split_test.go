@@ -17,7 +17,7 @@ const serviceAcceptanceModule = "github.com/Derek-X-Wang/wefty"
 
 // The service acceptance suite decides when the contract gate ends (#1035),
 // so each OS divides it into legs by package. Hosted macOS runs "cmd"
-// (cmd/wefty) and "rest"; ubuntu-latest runs "cmd", "l1" and "rest". A "rest"
+// (cmd/wefty) and "rest" serially; ubuntu-latest runs "cmd", "l1" and "rest". A "rest"
 // leg lists every package that the same tags list and skips the packages that
 // have their own leg on that OS, so a new package lands in "rest" by default.
 // The test runs each leg's real step script with a stub go command against the
@@ -51,6 +51,16 @@ func TestContractGateServiceAcceptanceLegsRunEveryPackageOnce(t *testing.T) {
     return
   fi
   printf '%s\n' "$@"
+}
+export -f go
+# Exercise the actual macOS step's dispatch without starting a hosted segment.
+bash() {
+  if [ "$1" = scripts/contract-gate-macos-segment.sh ]; then
+    shift
+    "$@"
+  else
+    command bash "$@"
+  fi
 }
 `
 		cmd := exec.Command("bash", "-e", "-c", stub+script)
@@ -102,17 +112,39 @@ func TestContractGateServiceAcceptanceLegsRunEveryPackageOnce(t *testing.T) {
 		shards := map[string][]string{}
 		runs := map[string]map[string]int{}
 		var names []string
+		type acceptanceLeg struct {
+			os, shard, skip, name, script string
+		}
+		var legs []acceptanceLeg
 		for _, leg := range job.Strategy.Matrix.Include {
-			goos := leg["os"]
-			names = append(names, strings.NewReplacer("${{ matrix.os }}", goos, "${{ matrix.shard }}", leg["shard"]).Replace(job.Name))
-			shards[goos] = append(shards[goos], leg["shard"])
-			args, err := runLeg(run.Run, leg["shard"], leg["skip"], false)
+			if leg["os"] != "ubuntu-latest" {
+				return fmt.Errorf("service-acceptance matrix must be Linux-only: %v", leg)
+			}
+			name := strings.NewReplacer("${{ matrix.os }}", leg["os"], "${{ matrix.shard }}", leg["shard"]).Replace(job.Name)
+			legs = append(legs, acceptanceLeg{leg["os"], leg["shard"], leg["skip"], name, run.Run})
+		}
+		for _, step := range workflow.Jobs["macos-contract"].Steps {
+			if step.Name != "Run service acceptance suite (macOS cmd)" && step.Name != "Run service acceptance suite (macOS rest)" {
+				continue
+			}
+			shard, skip := fmt.Sprint(step.Env["SHARD"]), fmt.Sprint(step.Env["SKIP"])
+			if step.If != "" || !strings.Contains(step.Run, "bash scripts/contract-gate-macos-segment.sh ") ||
+				(shard == "cmd" && skip != "") || (shard == "rest" && skip != "cmd/wefty") {
+				return fmt.Errorf("macOS %s must use the segment wrapper and original shard environment", step.Name)
+			}
+			legs = append(legs, acceptanceLeg{"macos-latest", shard, skip, step.Name, step.Run})
+		}
+		for _, leg := range legs {
+			goos := leg.os
+			names = append(names, leg.name)
+			shards[goos] = append(shards[goos], leg.shard)
+			args, err := runLeg(leg.script, leg.shard, leg.skip, false)
 			if err != nil {
-				return fmt.Errorf("%s / %s: %v", goos, leg["shard"], err)
+				return fmt.Errorf("%s / %s: %v", goos, leg.shard, err)
 			}
 			flags := []string{"test", "-p", "1", "-timeout=45m", "-tags=service_acceptance"}
 			if len(args) <= len(flags) || !slices.Equal(args[:len(flags)], flags) {
-				return fmt.Errorf("%s / %s runs go %q, want go %q and packages", goos, leg["shard"], args, flags)
+				return fmt.Errorf("%s / %s runs go %q, want go %q and packages", goos, leg.shard, args, flags)
 			}
 			if runs[goos] == nil {
 				runs[goos] = map[string]int{}
@@ -123,8 +155,8 @@ func TestContractGateServiceAcceptanceLegsRunEveryPackageOnce(t *testing.T) {
 				}
 				runs[goos][pkg]++
 			}
-			if _, err := runLeg(run.Run, leg["shard"], leg["skip"], true); leg["shard"] == "rest" && err == nil {
-				return fmt.Errorf("%s / %s passes when go list fails", goos, leg["shard"])
+			if _, err := runLeg(leg.script, leg.shard, leg.skip, true); leg.shard == "rest" && err == nil {
+				return fmt.Errorf("%s / %s passes when go list fails", goos, leg.shard)
 			}
 		}
 		slices.Sort(shards["macos-latest"])
@@ -132,12 +164,11 @@ func TestContractGateServiceAcceptanceLegsRunEveryPackageOnce(t *testing.T) {
 		if !slices.Equal(shards["macos-latest"], []string{"cmd", "rest"}) || !slices.Equal(shards["ubuntu-latest"], []string{"cmd", "l1", "rest"}) || len(shards) != 2 {
 			return fmt.Errorf("service-acceptance legs = %q, want macOS cmd and rest, and ubuntu-latest cmd, l1 and rest", shards)
 		}
-		// Check names are what branch rules and people see; the macOS names
-		// predate the Ubuntu split and stay as they were.
+		// Preserve the Linux check names and distinct macOS segment log names.
 		slices.Sort(names)
 		if want := []string{
-			"service-acceptance / macos-latest / cmd",
-			"service-acceptance / macos-latest / rest",
+			"Run service acceptance suite (macOS cmd)",
+			"Run service acceptance suite (macOS rest)",
 			"service-acceptance / ubuntu-latest / cmd",
 			"service-acceptance / ubuntu-latest / l1",
 			"service-acceptance / ubuntu-latest / rest",
@@ -176,10 +207,10 @@ func TestContractGateServiceAcceptanceLegsRunEveryPackageOnce(t *testing.T) {
 	}
 	for name, mutation := range map[string][]byte{
 		"ubuntu l1 leg removed":        bytes.Replace(payload, []byte("          - os: ubuntu-latest\n            shard: l1\n"), nil, 1),
-		"macOS rest leg removed":       bytes.Replace(payload, []byte("          - os: macos-latest\n            shard: rest\n            skip: cmd/wefty\n"), nil, 1),
+		"macOS rest leg removed":       bytes.Replace(payload, []byte("      - name: Run service acceptance suite (macOS rest)"), []byte("      - name: Wrong macOS rest step"), 1),
 		"ubuntu rest runs l1 again":    bytes.Replace(payload, []byte("skip: cmd/wefty l1\n"), []byte("skip: cmd/wefty\n"), 1),
-		"macOS rest runs cmd again":    bytes.Replace(payload, []byte("skip: cmd/wefty\n    runs-on"), []byte("skip: l1\n    runs-on"), 1),
-		"rest lists without tags":      bytes.Replace(payload, []byte(`$(go list -tags=service_acceptance ./...`), []byte(`$(go list ./...`), 1),
+		"macOS rest runs cmd again":    bytes.Replace(payload, []byte("SKIP: cmd/wefty\n"), []byte("SKIP: l1\n"), 1),
+		"rest lists without tags":      bytes.ReplaceAll(payload, []byte(`$(go list -tags=service_acceptance ./...`), []byte(`$(go list ./...`)),
 		"packages run in parallel":     bytes.Replace(payload, []byte(`go test -p 1 -timeout=45m`), []byte(`go test -timeout=45m`), 1),
 		"timeout dropped":              bytes.Replace(payload, []byte(`-timeout=45m -tags=service_acceptance $packages`), []byte(`-tags=service_acceptance $packages`), 1),
 		"list failure hidden":          bytes.Replace(payload, []byte("set -o pipefail\n          case \"$SHARD\""), []byte(`case "$SHARD"`), 1),

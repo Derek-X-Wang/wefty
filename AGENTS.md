@@ -16,4 +16,11 @@ Single-context: `CONTEXT.md` + `docs/adr/` at repo root (created lazily by /doma
 
 ## Development gates
 
-Run every gate in `.claude/skills/wefty-dev/SKILL.md` ("Gates") before you claim a change works, whatever your harness. Give `go test` a long limit, for example `go test -timeout 45m ./...`: the `cmd/wefty` package alone can take about 30 minutes on a busy Mac, and Go's default limit is 10 minutes. When you cap CPUs (for example `GOMAXPROCS=2` or `GOFLAGS=-p=1`), use `-timeout 60m` or more.
+Use the existing public GitHub PR CI (draft PRs are fine) for the routine
+test and build gates in `.claude/skills/wefty-dev/SKILL.md` ("Gates").
+For routine verification, read source and inspect diffs locally; run tests
+and builds on hosted runners. Before merging or claiming the
+gates pass, verify `all-tests-pass` and every other required check for the
+exact PR head, and preserve independent review. Report skipped or unrun
+checks as NOT-RUN. Real-machine, credentialed and production checks remain
+subject to their existing approval gates.

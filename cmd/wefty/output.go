@@ -557,10 +557,10 @@ func writeRunInspection(writer io.Writer, inspection runInspection) error {
 	if inspection.Execution == nil {
 		return nil
 	}
-	return writeRunExecution(writer, *inspection.Execution)
+	return writeRunExecution(writer, inspection.Run, *inspection.Execution)
 }
 
-func writeRunExecution(writer io.Writer, execution l3.RunExecution) error {
+func writeRunExecution(writer io.Writer, run contract.RunRecord, execution l3.RunExecution) error {
 	if _, err := fmt.Fprintln(writer, "\nEXECUTION"); err != nil {
 		return err
 	}
@@ -572,7 +572,14 @@ func writeRunExecution(writer io.Writer, execution l3.RunExecution) error {
 		return err
 	}
 	if execution.Job == nil {
-		return table.Flush()
+		if err := table.Flush(); err != nil {
+			return err
+		}
+		if run.Status == contract.RunQueued && run.DispatchHold == nil && execution.DispatchHold == nil {
+			_, err := fmt.Fprintln(writer, "queued; reason not available")
+			return err
+		}
+		return nil
 	}
 	if _, err := fmt.Fprintln(table, "JOB STATE\tNODE\tCURRENT ATTEMPT"); err != nil {
 		return err
@@ -588,7 +595,18 @@ func writeRunExecution(writer io.Writer, execution l3.RunExecution) error {
 			return err
 		}
 	}
-	return table.Flush()
+	if err := table.Flush(); err != nil {
+		return err
+	}
+	if reason := verifiedQueuedUnschedulableReason(run, execution); reason != "" {
+		_, err := fmt.Fprintf(writer, "queued: no eligible node: %s\n", reason)
+		return err
+	}
+	if run.Status == contract.RunQueued && run.DispatchHold == nil && execution.DispatchHold == nil {
+		_, err := fmt.Fprintln(writer, "queued; reason not available")
+		return err
+	}
+	return nil
 }
 
 func formatAPIError(apiError *contract.APIError) string {
