@@ -27,6 +27,10 @@ installation role. The contracts hold the full detail:
 >
 > Do not tear a fleet machine down by hand during this run. Stop and ask.
 
+> **Linux control plane:** use only
+> [the early path](#linux-control-plane-early-path-only). The stages and drills
+> in this runbook are written for a control-plane Mac.
+
 ## Plan
 
 | Stage | Machines | What you get |
@@ -1055,6 +1059,130 @@ devices in the admin console. Do not delete its folders by hand. See section 6.
 | Hand teardown of a fleet machine | No procedure. Stop and ask. |
 
 <!-- src: cmd/wefty/setup_fleet_guard.go; cmd/wefty/setup_remove.go; cmd/wefty/setup_fleet.go -->
+
+## Linux control plane: early path only
+
+This path sets up a Linux control plane and joins one Mac. It ends at doctor
+and status. It was checked against source only: `--help` on a fresh build,
+hosted CI for this text and every command below are NOT-RUN. It is not full
+acceptance of issue #1743 or #903.
+
+**Do not continue into other parts of this runbook** unless a step here names
+them. These are deferred and not tested for this Linux path: custom fault
+drills, reboot, upgrades, Stage 2 (converting an existing Mac), removing any
+identity, device or folder, and changing the live network policy.
+
+If any step does not show its Success result, **stop** and ask the owner. Do
+not tear anything down. Control-plane setup and the join cannot be undone with
+a wefty command.
+
+### L1. Preconditions
+
+All must be true before you make a key or run setup:
+
+1. The owner has explicitly authorized this Linux machine, this Mac, the
+   account on each and the private network account.
+2. Both machines and accounts are dedicated to this fleet. They hold no other
+   work, no sensitive data and no tool logins or env files.
+3. The network policy for `tag:wefty-control`, `tag:wefty-client` and
+   `tag:wefty-agent` is already in place under its own authorization.
+4. Network isolation has been verified. An allow-all rule defeats isolation.
+   This runbook has no verification step and changes no policy. Without that
+   verification, stop here.
+
+### L2. Check each machine
+
+1. **Where:** the Linux machine. Do the checks in step 0.6 under "A Linux
+   joining machine". **Success:** as written there, including `Linger=yes`.
+2. **Where:** the Mac. Do step 1 under "The control-plane Mac" in step 0.6: no
+   older wefty install. **Success:** as written there. An existing install
+   means conversion, which is deferred.
+3. **Where:** each machine, in a new login shell:
+
+   ```sh
+   env | grep -E '^(WEFTY_|TS_)' | cut -d= -f1 | grep . || echo "clean"
+   ls -ld ~/.claude ~/.claude/skills ~/.claude/skills/wefty \
+     ~/.claude/skills/wefty/SKILL.md \
+     ~/.agents ~/.agents/skills ~/.agents/skills/wefty \
+     ~/.agents/skills/wefty/SKILL.md 2>&1
+   command -v git
+   ```
+
+   **Success:** `clean`; neither `SKILL.md` exists; no listed path is a
+   symbolic link; `git` has a path. Setup writes the wefty skill to both
+   `SKILL.md` paths and can replace a file there. An existing file or a link
+   may be the owner's own: leave it and stop.
+
+### L3. Build one set of binaries
+
+1. **Where:** the build machine. Do step 0.3, items 1 to 3. Record `COMMIT`.
+2. **Where:** the build machine, in `CUTOVER/src`. A Linux control plane needs
+   all four binaries. For `aarch64`, use `GOARCH=arm64`:
+
+   ```sh
+   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false \
+     -ldflags="-X main.version=$(git rev-parse HEAD)" \
+     -o CUTOVER/linux/ ./cmd/wefty ./cmd/wefty-l1 ./cmd/wefty-l3 ./cmd/wefty-agent
+   shasum -a 256 CUTOVER/linux/* CUTOVER/darwin/*
+   ```
+
+3. Copy each set to its machine by a private channel.
+4. **Where:** the Linux machine run `sha256sum CUTOVER/linux/*`; the Mac run
+   `shasum -a 256 CUTOVER/darwin/*`. Then run `--version` on `wefty`,
+   `wefty-l1`, `wefty-l3` and `wefty-agent` in that machine's folder.
+   **Success:** the checksums match the build machine's, and all four print
+   `COMMIT`.
+
+### L4. Set up the Linux control plane (one-way)
+
+1. **Where:** the admin console. Make the four control-plane keys as in step
+   0.5. The four rows marked for the control-plane Mac apply to Linux too.
+2. **Where:** the Linux machine, in a fresh SSH login:
+
+   ```sh
+   printf 'cp-%s\n' "$(openssl rand -hex 4)"
+   CUTOVER/linux/wefty setup --role control-plane --node-id CP_NODE_ID
+   ```
+
+   Use the printed value as `CP_NODE_ID`. Check that the coordinator line says
+   `default`, then paste each key only at its own no-echo prompt.
+
+   **Success:** exit 0; every readiness line in step 1.4's report, including
+   `smoke run: VERIFIED`; a `Join code (non-secret):` line; and a
+   `Linux logout survival:` note that says the services survive logout.
+
+   The built-in smoke run is a fixed `true` script, pinned to this Node. It
+   sends none of your files.
+3. **Where:** the Linux machine. Run `~/.local/bin/wefty doctor`.
+   **Success:** exit 0. Checks that need a second machine stay `NOT-RUN`.
+
+### L5. Join the first Mac (one-way)
+
+1. **Where:** the admin console. Make the two joining keys as in step 0.5.
+2. **Where:** the Mac, in a new Terminal window:
+
+   ```sh
+   CUTOVER/darwin/wefty setup --role join --join-code JOIN_CODE
+   ```
+
+   Do not use `--with-person` or `--convert-plain`.
+
+   **Success:** exit 0, `Installation role: join`, readiness `VERIFIED`,
+   `smoke run: VERIFIED` and `This machine is node JOIN_NODE_ID.`
+3. **Where:** the Mac. Run `~/.local/bin/wefty doctor`. **Success:** exit 0.
+   Sleep and FileVault findings are advisory.
+4. **Where:** the Linux machine. Run `~/.local/bin/wefty status`.
+   **Success:** exit 0; two Nodes, both `alive`, claims `enabled`, the same
+   `AGENT VERSION` (`COMMIT`); `AUTO-ADMITTED` is `false` for the control
+   plane and `true` for the Mac.
+5. **Where:** the admin console. Revoke any unused key from this run.
+
+### L6. Record and stop
+
+Write a short summary with no keys, host names or network names: `COMMIT`, the
+two setup exit codes, the two smoke results, both doctor exit codes and the
+status result. Mark everything listed as deferred above as NOT-RUN. This path
+ends here.
 
 ## Evidence to record
 
