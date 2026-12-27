@@ -223,9 +223,19 @@ flowchart TD
 
 - A **client** uses its own identity and the public File API.
 - A **Node agent** uploads for one Job and one Workspace, under its Attempt
-  authority. The workload gets no Workspace credential, as it gets no run token
-  or Attempt credential today. The Workspace owner is checked against the Job's
-  original submitter, also when L3 dispatched the Job.
+  authority. A Workspace credential is never
+  delivered to the workload, not even to a Run with dispatch authority.
+
+**Ownership through L3.** For a Job that L3 dispatches, L1 records L3 as the
+originating submitter. The person's identity exists only in L3's trigger record,
+so L1 cannot compare it with the Workspace owner, and a field in the Job is not
+proof. The owner's client therefore asks L1 directly for a short-lived **use
+grant** before it submits the Run. The grant names one Workspace, the starting
+revision, and read or write. Only the run ledger may redeem it, once, for one Job.
+L3 passes it on and cannot widen it. L1 redeems it in the
+transaction that creates the Job and stores the link, so Restartable successors
+need no new grant. Replaying the same dispatch key returns the original Job, even
+after the grant is used or has expired. W5 owns the shape.
 
 ### Losing the control plane: ADR-0003
 
@@ -288,8 +298,10 @@ without its files, so the parent chain stays readable.
 
 **Secrets.** ADR-0002 says secrets end with the work that needed them. Captures
 follow that; versions do not. A secret in a returned file would last for weeks.
-Automatic return should therefore refuse common credential files, such as `.env`
-and private keys, by name and list them. The owner must also be able to purge a
+One rule therefore covers both directions. Filling a Workspace from a checkout and
+automatic return both leave out common credential files, such as `.env` and
+private keys, by name, even when Git tracks them. wefty lists what it left out, and
+the owner can include a named file on purpose. The owner must also be able to purge a
 file from every version. If the head contains it, the purge first writes a new
 head without it. A purge overrides the retention limits above. It lists every
 queued, running, restartable, or paused Job that starts from an affected version,
@@ -353,7 +365,8 @@ feature that other L1 clients cannot reach. L1 is the better home.
    command.
 3. After the command's process group ends, the Node compares the directory with
    the starting tree. It uses the capture rules: files in the starting version,
-   plus new files that are not ignored. It reports how many it skipped.
+   plus new files that are not ignored, except files that
+   the credential rule in section 4 leaves out. It reports how many it skipped.
 4. It uploads only missing objects. L1 applies the rules in section 4.
 5. The caller sees the version, the changed files, and whether the head moved.
 
@@ -362,8 +375,8 @@ Ordinary captured exec keeps the caller's base commit and history inside the run
 In Workspace mode the Node makes a private Git repository with one commit of the
 starting version. `git status`, `git diff`, and the tree's own `.gitignore` files
 then work. A command that needs older commits must use ordinary exec. A new
-Workspace is filled from a checkout with the capture's file rules, and records the
-source commit as information only.
+Workspace is filled from a checkout with the capture's file rules, except files that
+the credential rule in section 4 leaves out, and records the source commit as information only.
 
 **wefty never writes returned files into the caller's checkout by itself.** A
 command can produce any content, including Git hooks or build scripts. The caller
@@ -396,7 +409,8 @@ failover, so ADR-0002 still holds.
 ## 6. What does not travel
 
 - **Tool logins and environment files** ([#1683](https://github.com/Derek-X-Wang/wefty/issues/1683)).
-  A command that needs them still needs a Node that has them.
+  A command that needs them still needs a Node that has them. An environment file
+  travels only when the owner includes it by name.
 - **Installed dependencies.** Ignored folders are not returned. Reinstall them,
   or keep them in a node-local cache. W5 settles this.
 - **Platform-specific results.** A macOS binary does not run on Linux because its
@@ -431,6 +445,7 @@ Reconsider mounts only if W4 shows that building a directory is too slow.
 | W4 | Time and disk use to build a directory, cold and warm, on APFS and Linux |
 | W4 | A payload cannot change the cache through its working copy |
 | W5 | A command that fails, times out, or loses its Lease never moves the head |
+| W5 | A Run submitted through L3 cannot use a Workspace without its owner's grant |
 | W5 | A restarted Job starts from the same version as its first Attempt |
 | W5 | A full store gives `return_failed`, and the Run still completes |
 | W5 | Nothing is written to the caller's checkout without an explicit command |
@@ -452,7 +467,8 @@ start W3: the fleet cutover (#1743 and #903) stays first.
    stay.
 5. **A failed command returns its files on a side branch**, never on the head.
 6. **Automatic return refuses likely secret files by name** and lists them. It will
-   sometimes refuse a harmless file.
+   sometimes refuse a harmless file. Section 4 applies the same rule to
+   filling a Workspace from a checkout, and lets the owner include a named file.
 7. **Only the owner may write**, and Attempts of Jobs the owner submitted with that
    Workspace named. No sharing between people yet.
 
