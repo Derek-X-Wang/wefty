@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -41,25 +40,62 @@ func TestTreeRoundTrip(t *testing.T) {
 	for _, format := range []ObjectFormat{SHA1, SHA256} {
 		t.Run(string(format), func(t *testing.T) {
 			s, path := openTestStore(t, t.TempDir(), workspaceA, format)
-			git := func(args ...string) {
+			gitStore, gitPath := openTestStore(t, t.TempDir(), workspaceA, format)
+			for _, dir := range []string{path, gitPath} {
+				testGit(t, dir, nil, "init", "--bare", "--template=", "--object-format="+string(format))
+			}
+			// Git creates its own loose objects in a separate store, so reads of
+			// that store cannot accidentally exercise objects written by Put.
+			checkTree := func(tree Tree, want []TreeEntry) {
 				t.Helper()
-				cmd := exec.CommandContext(t.Context(), "git", args...)
-				cmd.Dir = path
-				cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + path, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
-				if output, err := cmd.CombinedOutput(); err != nil {
-					t.Fatalf("git %v: %v: %s", args, err, output)
+				var body []byte
+				var input bytes.Buffer
+				for _, entry := range want {
+					body = append(body, rawTreeEntry(string(entry.Mode), entry.Name, entry.OID)...)
+					mode, kind := string(entry.Mode), "blob"
+					if entry.Mode == Directory {
+						mode, kind = "040000", "tree"
+					}
+					fmt.Fprintf(&input, "%s %s %s\t%s\x00", mode, kind, entry.OID, entry.Name)
+				}
+				if tree != treeReference(format, body) {
+					t.Fatalf("tree reference = %+v; want %+v", tree, treeReference(format, body))
+				}
+				if oid := testGit(t, gitPath, input.Bytes(), "mktree", "-z"); string(oid) != tree.OID+"\n" {
+					t.Fatalf("Git tree OID = %q; want %s", oid, tree.OID)
+				}
+				for _, dir := range []string{path, gitPath} {
+					if raw := testGit(t, dir, nil, "cat-file", "tree", tree.OID); !bytes.Equal(raw, body) {
+						t.Fatalf("tree bytes in %s = %x; want %x", dir, raw, body)
+					}
+				}
+				if got, err := gitStore.GetTree(tree); err != nil || !slices.Equal(got, want) {
+					t.Fatalf("GetTree of Git object = %v, %v; want %v", got, err, want)
 				}
 			}
-			git("init", "--bare", "--object-format="+string(format))
-			file := reference(format, "content\x00\xff")
+			file := reference(format, "content\r\n\x00\xff")
 			link := reference(format, "a.c")
 			metadata := reference(format, "# Git metadata\n")
-			for ref, payload := range map[Blob]string{
-				file: "content\x00\xff", link: "a.c", metadata: "# Git metadata\n",
-			} {
+			attributes := reference(format, "a.c text eol=crlf\n")
+			blobs := map[Blob]string{
+				file:       "content\r\n\x00\xff",
+				link:       "a.c",
+				metadata:   "# Git metadata\n",
+				attributes: "a.c text eol=crlf\n",
+			}
+			refs := make(map[string]ObjectRef)
+			for ref, payload := range blobs {
 				if err := s.Put(ref, strings.NewReader(payload)); err != nil {
 					t.Fatal(err)
 				}
+				if raw := testGit(t, path, nil, "cat-file", "blob", ref.OID); string(raw) != payload {
+					t.Fatalf("Git blob bytes = %q; want %q", raw, payload)
+				}
+				if oid := testGit(t, gitPath, []byte(payload), "hash-object", "-w", "--stdin", "--no-filters"); string(oid) != ref.OID+"\n" {
+					t.Fatalf("Git blob OID = %q; want %s", oid, ref.OID)
+				}
+				checkGet(t, gitStore, ref, payload)
+				refs[ref.OID] = ref
 			}
 			empty, err := s.PutTree(nil, nil)
 			if err != nil || empty != treeReference(format, nil) {
@@ -68,23 +104,36 @@ func TestTreeRoundTrip(t *testing.T) {
 			if entries, err := s.GetTree(empty); err != nil || len(entries) != 0 {
 				t.Fatalf("empty tree read = %v, %v", entries, err)
 			}
-			refs := map[string]ObjectRef{file.OID: file, link.OID: link, metadata.OID: metadata}
-			child, err := s.PutTree([]TreeEntry{{Name: "nested", Mode: File, OID: file.OID}}, refs)
+			checkTree(empty, nil)
+			refs[empty.OID] = ObjectRef(empty)
+			childEntries := []TreeEntry{
+				{Name: "empty", Mode: Directory, OID: empty.OID},
+				{Name: "nested", Mode: File, OID: file.OID},
+			}
+			child, err := s.PutTree(childEntries, refs)
 			if err != nil {
 				t.Fatal(err)
 			}
+			checkTree(child, childEntries)
 			refs[child.OID] = ObjectRef(child)
 			// A directory named a sorts after a.c and before a0. Raw non-UTF-8
-			// names and spaces survive without normalization or JSON escaping.
+			// names, spaces and case/normalization distinctions are object bytes;
+			// no filesystem checkout is needed to represent them.
 			want := []TreeEntry{
+				{Name: ".gitattributes", Mode: File, OID: attributes.OID},
 				{Name: ".gitmodules", Mode: File, OID: metadata.OID},
 				{Name: ".g\u0130t", Mode: File, OID: file.OID},
 				{Name: ".g\u0130tmodules", Mode: Symlink, OID: link.OID},
+				{Name: "Case", Mode: File, OID: file.OID},
 				{Name: "a.c", Mode: File, OID: file.OID},
 				{Name: "a", Mode: Directory, OID: child.OID},
 				{Name: "a0", Mode: Executable, OID: file.OID},
+				{Name: "case", Mode: File, OID: file.OID},
+				{Name: "e\u0301", Mode: File, OID: file.OID},
 				{Name: "link", Mode: Symlink, OID: link.OID},
 				{Name: "raw \xff", Mode: File, OID: file.OID},
+				{Name: "shared", Mode: Directory, OID: child.OID},
+				{Name: "\u00e9", Mode: File, OID: file.OID},
 			}
 			input := slices.Clone(want)
 			slices.Reverse(input)
@@ -96,13 +145,7 @@ func TestTreeRoundTrip(t *testing.T) {
 			if !slices.Equal(input, original) {
 				t.Fatal("PutTree mutated caller entries")
 			}
-			var body []byte
-			for _, entry := range want {
-				body = append(body, rawTreeEntry(string(entry.Mode), entry.Name, entry.OID)...)
-			}
-			if root != treeReference(format, body) {
-				t.Fatalf("root reference = %+v; want %+v", root, treeReference(format, body))
-			}
+			checkTree(root, want)
 			got, err := s.GetTree(root)
 			if err != nil || !slices.Equal(got, want) {
 				t.Fatalf("GetTree = %v, %v; want %v", got, err, want)
@@ -114,9 +157,10 @@ func TestTreeRoundTrip(t *testing.T) {
 			if again, err := s.GetTree(root); err != nil || !slices.Equal(again, want) {
 				t.Fatalf("immutable tree changed: %v, %v", again, err)
 			}
-			// This fixture includes a regular .gitmodules file with valid content.
-			// Git also checks metadata types and contents across the object graph.
-			git("fsck", "--full", "--strict")
+			// Check the entire graph rooted at the same tree in both stores.
+			for _, dir := range []string{path, gitPath} {
+				testGit(t, dir, nil, "fsck", "--full", "--strict", root.OID)
+			}
 		})
 	}
 }

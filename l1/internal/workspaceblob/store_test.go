@@ -60,6 +60,21 @@ func checkGet(t *testing.T, s *Store, b Blob, want string) {
 	}
 }
 
+func testGit(t *testing.T, path string, input []byte, args ...string) []byte {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "git", args...)
+	cmd.Dir = path
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + path, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
+	cmd.Stdin = bytes.NewReader(input)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	output, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, stderr.String())
+	}
+	return output
+}
+
 func checkFanout(t *testing.T, path string, names ...string) {
 	t.Helper()
 	entries, err := os.ReadDir(filepath.Dir(path))
@@ -194,16 +209,7 @@ func TestLooseObjectCompatibility(t *testing.T) {
 	for _, format := range []ObjectFormat{SHA1, SHA256} {
 		t.Run(string(format), func(t *testing.T) {
 			s, path := openTestStore(t, t.TempDir(), workspaceA, format)
-			git := func(args ...string) {
-				t.Helper()
-				cmd := exec.CommandContext(t.Context(), "git", args...)
-				cmd.Dir = path
-				cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + path, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
-				if output, err := cmd.CombinedOutput(); err != nil {
-					t.Fatalf("git %v: %v: %s", args, err, output)
-				}
-			}
-			git("init", "--bare", "--object-format="+string(format))
+			testGit(t, path, nil, "init", "--bare", "--template=", "--object-format="+string(format))
 			for _, payload := range []string{"", "\x00hello\n\xff"} {
 				ref := reference(format, payload)
 				if err := s.Put(ref, strings.NewReader(payload)); err != nil {
@@ -211,7 +217,7 @@ func TestLooseObjectCompatibility(t *testing.T) {
 				}
 				checkGet(t, s, ref, payload)
 			}
-			git("fsck", "--full", "--strict")
+			testGit(t, path, nil, "fsck", "--full", "--strict")
 		})
 	}
 }
