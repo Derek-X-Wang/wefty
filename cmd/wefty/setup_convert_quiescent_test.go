@@ -68,10 +68,16 @@ func TestSetupConvertQuiescentWALWriter(t *testing.T) {
 	if directory == "" {
 		return
 	}
-	for _, entry := range []struct{ name, statement string }{
+	entries := []struct{ name, statement string }{
 		{"l1.sqlite", `INSERT INTO jobs(job_id,dispatch_key,request_hash,spec_json,state,created_ns,updated_ns) VALUES('late-job','late-job','hash','{"class":"one-shot"}','queued',0,0)`},
 		{"l3.sqlite", `INSERT INTO runs(run_id,dispatch_key,actor,idempotency_key,request_hash,status,params_json,tags_json,created_ns,updated_ns) VALUES('late-run','late-run','owner','late-run','hash','awaiting-input','{}','[]',0,0)`},
-	} {
+	}
+	if os.Getenv("WEFTY_TEST_CONVERSION_WAL_KIND") == "Workspace WAL" {
+		// Even one empty, differently cased non-table object is Workspace evidence.
+		entries = entries[:1]
+		entries[0].statement = `CREATE VIEW WORKSPACE_ROOT_BINDING AS SELECT 1 AS singleton WHERE 0`
+	}
+	for _, entry := range entries {
 		db, err := sql.Open("sqlite", filepath.Join(directory, entry.name))
 		if err != nil {
 			t.Fatal(err)
@@ -126,8 +132,16 @@ func TestSetupConvertQuiescentRealBinaryAndWAL(t *testing.T) {
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build L1: %v %s", err, out)
 	}
-	for _, late := range []bool{false, true} {
-		t.Run(map[bool]string{false: "empty", true: "late WAL"}[late], func(t *testing.T) {
+	for _, scenario := range []struct {
+		name     string
+		blockers []string
+	}{
+		{"empty", nil},
+		{"late WAL", []string{"queued job late-job", "run late-run"}},
+		{"Workspace WAL", []string{"Workspace evidence", "cannot preserve the Workspace root and objects"}},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			late := len(scenario.blockers) != 0
 			f := newConversionFixture(t)
 			paths, _ := resolveSetupPaths(f.home)
 			for name := range f.originals {
@@ -178,11 +192,20 @@ func TestSetupConvertQuiescentRealBinaryAndWAL(t *testing.T) {
 			r.afterFleetStep = func(step string) error {
 				if late && step == "convert:stopped:"+setupL3Label {
 					writer := exec.Command(os.Args[0], "-test.run=^TestSetupConvertQuiescentWALWriter$")
-					writer.Env = append(os.Environ(), "WEFTY_TEST_CONVERSION_WAL="+paths.data)
+					writer.Env = append(os.Environ(), "WEFTY_TEST_CONVERSION_WAL="+paths.data, "WEFTY_TEST_CONVERSION_WAL_KIND="+scenario.name)
 					if out, err := writer.CombinedOutput(); err != nil {
 						t.Fatalf("late WAL writer: %v %s", err, out)
 					}
+					if scenario.name == "Workspace WAL" {
+						main, err := os.ReadFile(filepath.Join(paths.data, "l1.sqlite"))
+						if err != nil || string(main) != f.originals["l1.sqlite"] {
+							t.Fatalf("Workspace schema change was not confined to WAL: %v", err)
+						}
+					}
 					for _, db := range []string{"l1.sqlite", "l3.sqlite"} {
+						if scenario.name == "Workspace WAL" && db == "l3.sqlite" {
+							continue
+						}
 						info, err := os.Stat(filepath.Join(paths.data, db+"-wal"))
 						if err != nil || info.Size() == 0 {
 							t.Fatalf("missing committed WAL for %s: %v", db, err)
@@ -254,8 +277,13 @@ func TestSetupConvertQuiescentRealBinaryAndWAL(t *testing.T) {
 				t.Fatalf("temporary inventory retained: %v", e)
 			}
 			if late {
-				if err == nil || commandExitCode(err) != exitConflict || !strings.Contains(err.Error(), "queued job late-job") || !strings.Contains(err.Error(), "run late-run") {
-					t.Fatalf("WAL submission not refused/listed: %v", err)
+				if err == nil || commandExitCode(err) != exitConflict || report.History != nil {
+					t.Fatalf("WAL evidence did not refuse before history: %v", err)
+				}
+				for _, blocker := range scenario.blockers {
+					if !strings.Contains(err.Error(), blocker) {
+						t.Fatalf("WAL evidence not listed (%s): %v", blocker, err)
+					}
 				}
 				f.assertPlain(t, before)
 			} else {

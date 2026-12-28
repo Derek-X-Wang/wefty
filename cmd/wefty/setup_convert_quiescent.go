@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/Derek-X-Wang/wefty/contract"
@@ -73,6 +74,9 @@ func checkQuiescentPlainConversionWork(ctx context.Context, host setupHost, requ
 		if strings.TrimSpace(blocker) == "" {
 			return errors.New("invalid empty quiescent conversion blocker")
 		}
+	}
+	if slices.Contains(inventory.Blockers, conversioninventory.WorkspaceEvidenceBlocker) {
+		return &apiResponseError{APIError: contract.APIError{Code: contract.ErrorConflict, Message: "conversion blocked: " + strings.Join(inventory.Blockers, ", ") + ". Conversion cannot preserve the Workspace root and objects. Keep the plain installation."}}
 	}
 	return refusePlainConversionWork(inventory.Blockers)
 }
