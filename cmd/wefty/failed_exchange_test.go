@@ -43,17 +43,17 @@ func TestHTTPFailedExchangeAdapters(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), budget)
 				defer cancel()
 				arrived := make(chan struct{}, 1)
-				bodyRelease := make(chan struct{})
+				handlerRelease := make(chan struct{})
 				notify := func() {
 					select {
 					case arrived <- struct{}{}:
 					default:
 					}
 				}
-				handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					if failure == "header-timeout" || failure == "cancel-headers" {
 						notify()
-						<-r.Context().Done()
+						<-handlerRelease
 						return
 					}
 					status := http.StatusOK
@@ -86,7 +86,7 @@ func TestHTTPFailedExchangeAdapters(t *testing.T) {
 					_, _ = w.Write([]byte("{"))
 					if failure == "stalled-body" || failure == "cancel-body" {
 						w.(http.Flusher).Flush()
-						<-bodyRelease
+						<-handlerRelease
 					}
 				})
 				var server *httptest.Server
@@ -96,9 +96,10 @@ func TestHTTPFailedExchangeAdapters(t *testing.T) {
 					server = httptest.NewServer(handler)
 				}
 				defer server.Close()
-				// Release body handlers before Close waits for them. A request
-				// cancellation must not let the handler complete the body.
-				defer close(bodyRelease)
+				// Release stalled handlers before Close waits for them. A request
+				// cancellation must not let the handler send implicit 200 headers
+				// or finish the body before the client returns.
+				defer close(handlerRelease)
 				address, _ := url.Parse(server.URL)
 				dialRelease := make(chan struct{})
 				defer close(dialRelease)
