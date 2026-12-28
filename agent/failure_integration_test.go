@@ -4260,7 +4260,7 @@ func (clock *manualClock) NewTimer(duration time.Duration) Timer {
 	defer clock.mu.Unlock()
 	caller := newTimerCaller()
 	timer := &manualTimer{clock: clock, channel: make(chan time.Time, 1), deadline: clock.now.Add(duration), active: true,
-		claimWait: caller == claimWaitFunction, renewalWait: caller == renewalWaitFunction}
+		claimWait: caller == claimWaitFunction, renewalWait: caller == renewalWaitFunction, completionWait: caller == completionWaitFunction}
 	clock.timers = append(clock.timers, timer)
 	return timer
 }
@@ -4283,6 +4283,17 @@ func (clock *manualClock) claimWaitArmed(deadline time.Time) bool {
 	defer clock.mu.Unlock()
 	for _, timer := range clock.timers {
 		if timer.active && timer.claimWait && timer.deadline.Equal(deadline) {
+			return true
+		}
+	}
+	return false
+}
+
+func (clock *manualClock) renewalWaitArmed(deadline time.Time) bool {
+	clock.mu.Lock()
+	defer clock.mu.Unlock()
+	for _, timer := range clock.timers {
+		if timer.active && timer.renewalWait && timer.deadline.Equal(deadline) {
 			return true
 		}
 	}
@@ -4396,6 +4407,8 @@ type manualTimer struct {
 	claimWait bool
 	// renewalWait marks an attempt renewal loop's wait before its next renewal.
 	renewalWait bool
+	// completionWait marks the live completion delivery retry wait.
+	completionWait bool
 }
 
 // claimWaitFunction names the only place a claim worker waits between claim
@@ -4405,6 +4418,9 @@ var claimWaitFunction = runtime.FuncForPC(reflect.ValueOf((*agentSession).waitFo
 // renewalWaitFunction names the only place an attempt waits between lease
 // renewals.
 var renewalWaitFunction = runtime.FuncForPC(reflect.ValueOf((*attemptLifecycle).renewalLoop).Pointer()).Name()
+
+// completionWaitFunction identifies the completion delivery retry timer.
+var completionWaitFunction = runtime.FuncForPC(reflect.ValueOf((*attemptLifecycle).completeWithRetryMode).Pointer()).Name()
 
 // newTimerCaller names the function that called manualClock.NewTimer.
 func newTimerCaller() string {
