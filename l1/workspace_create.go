@@ -8,16 +8,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/Derek-X-Wang/wefty/contract"
 	"github.com/Derek-X-Wang/wefty/internal/durable"
 	"github.com/Derek-X-Wang/wefty/l1/internal/workspaceblob"
+	"golang.org/x/sys/unix"
 )
 
 // This file is the internal creation entry for an empty Workspace. Nothing in
@@ -104,7 +107,9 @@ var syncWorkspaceRootParent = durable.SyncDir
 //
 // The caller must durably provision the root's ancestors and any symlinks used
 // to reach it, and keep the paths stable through opening and use. This entry
-// syncs the root's actual parent before its first claim.
+// syncs the root's actual parent before its first claim. The caller also keeps
+// the private root exclusively under L1 control; the initialization lock
+// coordinates L1 callers that obey this contract.
 //
 // The binding names the root's real path, the real path of the database file
 // SQLite has open, and the database's authority instance. The same bytes are
@@ -125,7 +130,31 @@ func (s *Store) openWorkspaceRoot(ctx context.Context, path string) (root *works
 	}); err != nil {
 		return nil, snapshotReadError(err, "read Workspace root binding")
 	}
+	var write *writeTransaction
 	if stored == "" {
+		// Serialize the first claim across all connections to this database,
+		// including callers choosing different roots. The earlier snapshot is
+		// only an admission check. Acquire the database before the root lock.
+		write, err = s.beginWriteTransaction(ctx, nil)
+		if err != nil {
+			return nil, internalError(err, "begin Workspace root binding")
+		}
+		defer write.rollback()
+		stored, database, err = write.decisionReads().workspaceRootBinding(write.ctx)
+		if err != nil {
+			return nil, internalError(err, "read Workspace root binding")
+		}
+	}
+	if stored == "" {
+		var populated bool
+		if err := write.tx.QueryRowContext(write.ctx, `SELECT EXISTS(SELECT 1 FROM workspaces)
+			OR EXISTS(SELECT 1 FROM workspace_versions) OR EXISTS(SELECT 1 FROM workspace_refs)
+			OR EXISTS(SELECT 1 FROM workspace_create_receipts)`).Scan(&populated); err != nil {
+			return nil, internalError(err, "inspect unbound Workspace metadata")
+		}
+		if populated {
+			return nil, protocolError(contract.ErrorConflict, "unbound database already records Workspaces")
+		}
 		if err := durable.MkdirAll(path, "", 0o700); err != nil {
 			return nil, internalError(err, "create Workspace root")
 		}
@@ -150,97 +179,278 @@ func (s *Store) openWorkspaceRoot(ctx context.Context, path string) (root *works
 			_ = dir.Close()
 		}
 	}()
-	info, err := dir.Stat(".")
+	rootFile, err := dir.Open(".")
+	if err != nil {
+		return nil, internalError(err, "hold Workspace root")
+	}
+	defer rootFile.Close()
+	if stored == "" {
+		// Another database has its own SQLite lock. Lock the directory inode
+		// too, without waiting under the database write lock. No lock file is
+		// needed and process exit releases both locks.
+		if err := unix.Flock(int(rootFile.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			if errors.Is(err, unix.EWOULDBLOCK) {
+				return nil, protocolError(contract.ErrorUnavailable, "Workspace root initialization is busy; retry")
+			}
+			return nil, internalError(err, "lock Workspace root")
+		}
+		defer unix.Flock(int(rootFile.Fd()), unix.LOCK_UN)
+	}
+	info, err := rootFile.Stat()
 	if err != nil {
 		return nil, internalError(err, "inspect Workspace root")
 	}
-	if info.Mode().Perm()&0o077 != 0 {
+	if !workspacePrivateDirectory(info) {
 		return nil, protocolError(contract.ErrorConflict, "Workspace root must be private to its owner")
 	}
+	if !workspaceRootEntryMatches(path, info) {
+		return nil, protocolError(contract.ErrorConflict, "Workspace root directory identity changed")
+	}
 	if stored == "" {
-		// MkdirAll syncs the lexical parent, which can differ from the real
-		// parent when the root itself is a symlink. Sync the resolved root's
-		// entry even if MkdirAll memoized an earlier sync of the supplied path.
 		parent, err := os.OpenRoot(filepath.Dir(path))
 		if err != nil {
 			return nil, internalError(err, "open Workspace root parent")
 		}
 		defer parent.Close()
+		// MkdirAll syncs the lexical parent, which can differ from the real
+		// parent when the root itself is a symlink. Sync the resolved root's
+		// entry even if MkdirAll memoized an earlier sync of the supplied path.
+		if !workspaceSameEntry(parent, filepath.Base(path), info) || !workspaceRootEntryMatches(path, info) {
+			return nil, protocolError(contract.ErrorConflict, "Workspace root directory identity changed")
+		}
 		if err := syncWorkspaceRootParent(parent); err != nil {
 			return nil, internalError(err, "sync Workspace root parent")
 		}
-		if err := claimWorkspaceRoot(dir, binding); err != nil {
+		if !workspaceSameEntry(parent, filepath.Base(path), info) || !workspaceRootEntryMatches(path, info) {
+			return nil, protocolError(contract.ErrorConflict, "Workspace root directory identity changed")
+		}
+		if err := claimWorkspaceRoot(dir, rootFile, binding); err != nil {
 			return nil, err
 		}
-		if err := s.recordWorkspaceRoot(ctx, binding); err != nil {
+		if !workspaceSameEntry(parent, filepath.Base(path), info) || !workspaceRootEntryMatches(path, info) {
+			return nil, protocolError(contract.ErrorConflict, "Workspace root directory identity changed")
+		}
+		if err := s.recordWorkspaceRoot(ctx, write, binding, database); err != nil {
 			return nil, err
 		}
-	} else if !durable.Holds(dir, workspaceRootMarker, []byte(binding), 0o600) {
-		return nil, protocolError(contract.ErrorConflict, "Workspace root does not hold this database's marker")
+	} else {
+		marker, _, err := openWorkspaceMarker(dir, rootFile, binding)
+		if err != nil {
+			return nil, err
+		}
+		if err := marker.Close(); err != nil {
+			return nil, internalError(err, "close Workspace root marker")
+		}
 	}
 	return &workspaceRoot{store: s, dir: dir}, nil
 }
 
-// claimWorkspaceRoot marks an empty directory. Publishing the marker never
-// replaces a file, so of two databases exactly one can claim a root. A claim
-// that stopped before its database row is finished only while the root still
-// holds no Workspace; any other contents are refused.
-func claimWorkspaceRoot(dir *os.Root, binding string) error {
+func workspaceOwned(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Uid == uint32(os.Geteuid())
+}
+
+func workspacePrivateDirectory(info os.FileInfo) bool {
+	return info.IsDir() && workspaceOwned(info) && info.Mode().Perm()&0o077 == 0
+}
+
+func workspaceRootEntryMatches(path string, held os.FileInfo) bool {
+	entry, err := os.Lstat(path)
+	return err == nil && workspacePrivateDirectory(entry) && entry.Mode() == held.Mode() && os.SameFile(entry, held)
+}
+
+func workspaceSameEntry(dir *os.Root, name string, held os.FileInfo) bool {
+	entry, err := dir.Lstat(name)
+	return err == nil && entry.Mode() == held.Mode() && workspaceOwned(entry) && os.SameFile(entry, held)
+}
+
+// Read the exact file that will be synced. A staging name can never establish
+// authority: only the published marker is opened here.
+func openWorkspaceMarker(dir *os.Root, rootFile *os.File, binding string) (marker *os.File, info os.FileInfo, err error) {
+	refusal := protocolError(contract.ErrorConflict, "Workspace root does not hold this database's marker")
+	before, err := dir.Lstat(workspaceRootMarker)
+	if err != nil || before.Mode() != 0o600 || !workspaceOwned(before) || before.Size() != int64(len(binding)) {
+		return nil, nil, refusal
+	}
+	fd, err := unix.Openat(int(rootFile.Fd()), workspaceRootMarker, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, refusal
+	}
+	file := os.NewFile(uintptr(fd), workspaceRootMarker)
+	if file == nil {
+		_ = unix.Close(fd)
+		return nil, nil, internalError(errors.New("invalid marker descriptor"), "hold Workspace root marker")
+	}
+	defer func() {
+		if err != nil {
+			_ = file.Close()
+		}
+	}()
+	info, err = file.Stat()
+	if err != nil || info.Mode() != before.Mode() || !workspaceOwned(info) || info.Size() != before.Size() || !os.SameFile(before, info) || !workspaceSameEntry(dir, workspaceRootMarker, info) {
+		return nil, nil, refusal
+	}
+	payload, err := io.ReadAll(io.LimitReader(file, int64(len(binding))+1))
+	if err != nil || string(payload) != binding {
+		return nil, nil, refusal
+	}
+	return file, info, nil
+}
+
+// durable.CreateFile publishes a synced unique stage with a hardlink. If it
+// was interrupted just after linking, exactly one stage can still name the
+// marker's inode. Preserve that name, and refuse every other extra entry.
+func workspaceClaimLayout(dir *os.Root, marker os.FileInfo) (storage bool, err error) {
+	entries, err := fs.ReadDir(dir.FS(), ".")
+	if err != nil {
+		return false, internalError(err, "list Workspace root")
+	}
+	links := uint64(1)
+	for _, entry := range entries {
+		name := entry.Name()
+		switch name {
+		case workspaceRootMarker:
+			continue
+		case "workspaces":
+			storage = true
+		default:
+			suffix, staged := strings.CutPrefix(name, workspaceRootMarker+durable.StagingSuffix+"-")
+			decoded, decodeErr := hex.DecodeString(suffix)
+			if !staged || len(decoded) != 8 || decodeErr != nil || suffix != hex.EncodeToString(decoded) || links != 1 || !workspaceSameEntry(dir, name, marker) {
+				return false, protocolError(contract.ErrorConflict, "Workspace root holds unknown files")
+			}
+			links++
+		}
+	}
+	stat, ok := marker.Sys().(*syscall.Stat_t)
+	if !ok || uint64(stat.Nlink) != links || !workspaceSameEntry(dir, workspaceRootMarker, marker) {
+		return false, protocolError(contract.ErrorConflict, "Workspace root marker identity or links changed")
+	}
+	return storage, nil
+}
+
+// claimWorkspaceRoot runs under both initialization locks. An unbound root
+// must have no Workspace contents. Unknown entries are never removed, even
+// if their names resemble a stage or their bytes match the marker.
+func claimWorkspaceRoot(dir *os.Root, rootFile *os.File, binding string) (err error) {
 	entries, err := fs.ReadDir(dir.FS(), ".")
 	if err != nil {
 		return internalError(err, "list Workspace root")
 	}
 	if len(entries) == 0 {
-		if err := durable.CreateFile(dir, workspaceRootMarker, []byte(binding), 0o600); err != nil && !errors.Is(err, fs.ErrExist) {
+		if err := durable.CreateFile(dir, workspaceRootMarker, []byte(binding), 0o600); err != nil {
 			return internalError(err, "mark Workspace root")
 		}
 	}
-	if !durable.Holds(dir, workspaceRootMarker, []byte(binding), 0o600) {
-		return protocolError(contract.ErrorConflict, "Workspace root is not empty or belongs to another database")
+	marker, info, err := openWorkspaceMarker(dir, rootFile, binding)
+	if err != nil {
+		return err
 	}
-	// This also syncs a marker that an interrupted claim left unsynced.
-	if err := durable.Mkdir(dir, "workspaces", 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
-		return internalError(err, "create Workspace directory")
+	defer func() {
+		if closeErr := marker.Close(); err == nil && closeErr != nil {
+			err = internalError(closeErr, "close Workspace root marker")
+		}
+	}()
+	storage, err := workspaceClaimLayout(dir, info)
+	if err != nil {
+		return err
 	}
-	if entries, err = fs.ReadDir(dir.FS(), "."); err != nil {
-		return internalError(err, "list Workspace root")
+	if err := marker.Sync(); err != nil {
+		return internalError(err, "sync Workspace root marker")
 	}
-	workspaces, err := fs.ReadDir(dir.FS(), "workspaces")
+	if !storage {
+		// Confirm publication before creating any storage entries, including
+		// when a predecessor stopped before syncing the final marker name.
+		if err := durable.SyncDir(dir); err != nil {
+			return internalError(err, "sync Workspace root")
+		}
+		if err := dir.Mkdir("workspaces", 0o700); err != nil {
+			return internalError(err, "create Workspace directory")
+		}
+	}
+	before, err := dir.Lstat("workspaces")
+	if err != nil || !workspacePrivateDirectory(before) {
+		return protocolError(contract.ErrorConflict, "Workspace storage must be a private directory")
+	}
+	workspaces, err := dir.OpenRoot("workspaces")
+	if err != nil {
+		return internalError(err, "open Workspace directory")
+	}
+	defer workspaces.Close()
+	held, err := workspaces.Stat(".")
+	if err != nil || !workspacePrivateDirectory(held) || !os.SameFile(before, held) || !workspaceSameEntry(dir, "workspaces", held) {
+		return protocolError(contract.ErrorConflict, "Workspace directory identity changed")
+	}
+	contents, err := fs.ReadDir(workspaces.FS(), ".")
 	if err != nil {
 		return internalError(err, "list Workspace directory")
 	}
-	if len(entries) != 2 || len(workspaces) != 0 {
+	if len(contents) != 0 {
 		return protocolError(contract.ErrorConflict, "Workspace root already holds files that this database does not record")
+	}
+	if err := durable.SyncDir(workspaces); err != nil {
+		return internalError(err, "sync Workspace directory")
+	}
+	if err := durable.SyncDir(dir); err != nil {
+		return internalError(err, "sync Workspace root")
+	}
+	// Recheck the held identities before the binding may become visible.
+	after, err := marker.Stat()
+	if err != nil {
+		return internalError(err, "inspect Workspace root marker")
+	}
+	if after.Mode() != info.Mode() || after.Size() != info.Size() || !workspaceOwned(after) {
+		return protocolError(contract.ErrorConflict, "Workspace root marker changed during confirmation")
+	}
+	storage, err = workspaceClaimLayout(dir, after)
+	if err != nil {
+		return err
+	}
+	if !storage || !workspaceSameEntry(dir, "workspaces", held) {
+		return protocolError(contract.ErrorConflict, "Workspace directory identity changed")
 	}
 	return nil
 }
 
-// recordWorkspaceRoot is safe to repeat after an unclear commit: the next open
-// finds either the same binding or a claim to finish.
-func (s *Store) recordWorkspaceRoot(ctx context.Context, binding string) error {
-	write, err := s.beginWriteTransaction(ctx, nil)
-	if err != nil {
-		return internalError(err, "begin Workspace root binding")
-	}
-	defer write.rollback()
-	stored, _, err := write.decisionReads().workspaceRootBinding(write.ctx)
-	if err != nil {
-		return internalError(err, "read Workspace root binding")
-	}
-	if stored == binding {
-		return nil
-	}
-	if stored != "" {
-		return protocolError(contract.ErrorConflict, "database was bound to a different Workspace root")
-	}
+// recordWorkspaceRoot uses the transaction that authorized the filesystem
+// claim. A failed commit may be visible now or after recovery; only a retry
+// with the same database, authority and root is safe.
+func (s *Store) recordWorkspaceRoot(ctx context.Context, write *writeTransaction, binding, database string) error {
 	if _, err := write.tx.ExecContext(write.ctx, `INSERT INTO workspace_root_binding(singleton, binding, created_ns)
 		VALUES(1, ?, ?)`, binding, write.at.UnixNano()); err != nil {
 		return internalError(err, "store Workspace root binding")
 	}
-	if err := write.commit(); err != nil {
-		return internalError(err, "commit Workspace root binding")
+	if err := s.reconfigurationCheckpoint("workspace_root_recorded"); err != nil {
+		return err
 	}
-	return nil
+	commitErr := write.commit()
+	if commitErr == nil {
+		commitErr = s.reconfigurationCheckpoint("workspace_root_committed")
+	}
+	if commitErr == nil {
+		return nil
+	}
+	_ = write.rollback()
+	var stored, observedDatabase string
+	readErr := s.withReadSnapshot(context.WithoutCancel(ctx), nil, func(ctx context.Context, reads readModel) error {
+		var err error
+		stored, observedDatabase, err = reads.workspaceRootBinding(ctx)
+		if err != nil {
+			return err
+		}
+		observedDatabase, err = filepath.EvalSymlinks(observedDatabase)
+		return err
+	})
+	if readErr == nil && observedDatabase == database && stored == binding {
+		return nil
+	}
+	if readErr == nil && (observedDatabase != database || stored != "") {
+		return protocolError(contract.ErrorConflict, "database was bound to a different Workspace root")
+	}
+	return &Error{Code: contract.ErrorUnavailable,
+		Message: "Workspace root binding outcome is unknown; retry the same root with the same database",
+		Cause:   errors.Join(commitErr, readErr),
+		Details: map[string]any{"reason": "workspace_root_binding_outcome_unknown"}}
 }
 
 // workspaceRootBinding returns the recorded binding, empty if there is none,
