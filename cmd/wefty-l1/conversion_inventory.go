@@ -26,6 +26,16 @@ func inventoryPlainConversion(ctx context.Context, controlPath, ledgerPath, node
 		return result, err
 	}
 	defer control.Close()
+	// Even an empty or partial Workspace schema may have a private root. The
+	// history allowlist cannot preserve it, and this copy grants no root authority.
+	var workspaceEvidence bool
+	if err := control.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+ WHERE name COLLATE NOCASE IN ('workspace_root_binding', 'workspaces', 'workspace_versions', 'workspace_refs', 'workspace_create_receipts'))`).Scan(&workspaceEvidence); err != nil {
+		return result, fmt.Errorf("L1 Workspace evidence inventory: %w", err)
+	}
+	if workspaceEvidence {
+		result.Blockers = append(result.Blockers, conversioninventory.WorkspaceEvidenceBlocker)
+	}
 	ledger, err := openConversionInventoryDB(ledgerPath)
 	if err != nil {
 		return result, err

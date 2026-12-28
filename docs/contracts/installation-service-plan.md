@@ -403,7 +403,12 @@ the live check; mixed inventories retain the job/run advice as well. L3 is
 required because an unfinished run may have no L1 job. It prints exactly the version-1 JSON shape
 `{"version":1,"blockers":[]}` (one line, sorted unique strings; an empty inventory
 is an array, never `null`) and exits without starting a service. Entries are
-`queued job ID`, `claimed job ID`, `service job ID`, `run ID` or `Computer ID`.
+`queued job ID`, `claimed job ID`, `service job ID`, `run ID`, `Computer ID` or
+`Workspace evidence`. The quiescent L1 copy is also checked for the five reserved
+Workspace schema names, including empty or partial schema and non-table objects
+with those names. Any match refuses before history inventory or moves because
+the private Workspace root and its objects cannot be preserved by conversion.
+An unreadable schema follows the existing inventory failure recovery.
 Malformed or unavailable inventory never implies an empty installation. This
 private offline JSON is not a new HTTP API or exit code.
 

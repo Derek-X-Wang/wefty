@@ -4,6 +4,10 @@ package conversioninventory
 
 import "github.com/Derek-X-Wang/wefty/contract"
 
+// WorkspaceEvidenceBlocker is emitted by the quiescent L1 inventory when the
+// database has a Workspace schema object that conversion cannot preserve.
+const WorkspaceEvidenceBlocker = "Workspace evidence"
+
 // Result is the version-1 JSON emitted by wefty-l1 --conversion-inventory.
 // Blockers is always an array, including when empty; entries are sorted/unique.
 type Result struct {
