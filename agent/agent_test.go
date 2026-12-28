@@ -586,6 +586,8 @@ func TestLeaseRenewalContinuesWhileCompletionRetriesPastOriginalExpiry(t *testin
 	const renewalInterval = 200 * time.Millisecond
 	const retryInterval = 50 * time.Millisecond
 	clock := newManualClock(time.Now())
+	initialTime := clock.Now()
+	initialRenewal := initialTime.Add(renewalInterval)
 	network := plain.NewNetwork()
 	serverFabric := network.NewFabric(fabric.Identity{NodeID: "control-plane"})
 	store, err := l1.OpenStore(filepath.Join(t.TempDir(), "completion-retry.sqlite"), l1.StoreOptions{Clock: clock, LeaseDuration: leaseDuration})
@@ -687,18 +689,47 @@ func TestLeaseRenewalContinuesWhileCompletionRetriesPastOriginalExpiry(t *testin
 		return attempts[0]
 	}
 	original := attempt()
-	if !original.LeaseLive || !original.LeaseExpiresAt.Equal(clock.Now().Add(leaseDuration)) {
+	if !original.LeaseLive || !original.LeaseExpiresAt.Equal(initialTime.Add(leaseDuration)) {
 		t.Fatalf("initial lease = %+v", original)
 	}
-	// Move within the original lease only after the renewal worker is waiting.
-	// Keep a meaningful margin in the renewed lease for the later expiry check.
+	// Pin the first renewal before driving the completion retry. A rejected
+	// request alone does not establish that the completion loop has retried.
 	if err := awaitFixtureCondition(ctx, "renewal wait", func() bool {
-		return clock.renewalWaitArmed(clock.Now().Add(renewalInterval))
+		return clock.renewalWaitArmed(initialRenewal)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	clock.Advance(2 * time.Second)
+	if err := awaitFixtureCondition(ctx, "completion retry before first renewal", func() bool {
+		if !clock.renewalWaitArmed(initialRenewal) {
+			t.Fatal("initial renewal wait stopped before completion retried")
+		}
+		if completionRequests.Load() >= 2 {
+			return true
+		}
+		// Drive only the first completion retry timer, once. While waiting
+		// for its HTTP request, keep the clock below the renewal deadline.
+		if clock.Now().Equal(initialTime) {
+			clock.advance(retryInterval, func(timer *manualTimer) bool { return timer.completionWait })
+		}
+		return false
+	}); err != nil {
+		t.Fatal(err)
+	}
+	retriedAt := clock.Now()
+	if !retriedAt.Equal(initialTime.Add(retryInterval)) || !retriedAt.Before(initialRenewal) || !clock.renewalWaitArmed(initialRenewal) {
+		t.Fatalf("completion retried without preserving initial renewal wait: retry=%s renewal=%s", retriedAt, initialRenewal)
+	}
+	beforeRenewal := attempt()
+	if beforeRenewal.AttemptID != original.AttemptID || !beforeRenewal.LeaseLive || !beforeRenewal.LeaseExpiresAt.Equal(original.LeaseExpiresAt) {
+		t.Fatalf("original lease changed before triggering renewal: original=%+v current=%+v", original, beforeRenewal)
+	}
+	// Only now trigger renewal. Keep a meaningful margin in the renewed
+	// lease for the later expiry check.
+	clock.Advance(initialTime.Add(2 * time.Second).Sub(clock.Now()))
 	if err := awaitFixtureCondition(ctx, "committed completion-phase renewal", func() bool {
+		if !clock.Now().Before(original.LeaseExpiresAt) {
+			t.Fatal("renewal did not succeed before original lease expiry")
+		}
 		// After the clock jump consumed the first wait, the next regular
 		// wait marks a successful response and local watchdog renewal.
 		if clock.renewalWaitArmed(clock.Now().Add(renewalInterval)) {
@@ -706,26 +737,20 @@ func TestLeaseRenewalContinuesWhileCompletionRetriesPastOriginalExpiry(t *testin
 		}
 		// A canceled RPC can arm a transient retry. Drive that wait without
 		// advancing time while the real HTTP/SQLite operation is in flight.
-		clock.advance(retryInterval, func(timer *manualTimer) bool { return timer.renewalWait })
+		if clock.Now().Add(retryInterval).Before(original.LeaseExpiresAt) {
+			clock.advance(retryInterval, func(timer *manualTimer) bool { return timer.renewalWait })
+		}
 		return false
 	}); err != nil {
 		t.Fatal(err)
 	}
 	// Read the real committed L1 row, including its identity and deadline.
 	committed := attempt()
-	if committed.AttemptID != original.AttemptID || !committed.LeaseLive || !committed.LeaseExpiresAt.After(original.LeaseExpiresAt) {
-		t.Fatalf("renewal was not committed for original attempt: original=%+v committed=%+v", original, committed)
-	}
-	// Observe a real retry of the rejected completion. If its timer was
-	// armed after the clock jump, drive that specific wait as well.
-	if err := awaitFixtureCondition(ctx, "completion retry", func() bool {
-		if completionRequests.Load() >= 2 {
-			return true
-		}
-		clock.advance(retryInterval, func(timer *manualTimer) bool { return timer.completionWait })
-		return false
-	}); err != nil {
-		t.Fatal(err)
+	// L1 writes the renewal transaction's time plus leaseDuration as expiry.
+	renewedAt := committed.LeaseExpiresAt.Add(-leaseDuration)
+	if committed.AttemptID != original.AttemptID || !committed.LeaseLive || !committed.LeaseExpiresAt.After(original.LeaseExpiresAt) ||
+		!renewedAt.After(retriedAt) || !renewedAt.Before(original.LeaseExpiresAt) || !clock.Now().Before(original.LeaseExpiresAt) {
+		t.Fatalf("renewal was not committed after retry and before original expiry: retry=%s renewed=%s original=%+v committed=%+v", retriedAt, renewedAt, original, committed)
 	}
 	pastOriginal := original.LeaseExpiresAt.Add(time.Millisecond)
 	if !clock.Now().Before(pastOriginal) || !pastOriginal.Before(committed.LeaseExpiresAt) {
@@ -738,25 +763,27 @@ func TestLeaseRenewalContinuesWhileCompletionRetriesPastOriginalExpiry(t *testin
 	stillActive, err := store.GetJob(t.Context(), job.JobID)
 	live := attempt()
 	if err != nil || stillActive.State != contract.JobRunning || stillActive.CurrentAttemptID != original.AttemptID ||
-		live.AttemptID != original.AttemptID || live.State != contract.AttemptRunning || !live.LeaseLive || live.Result != nil {
+		live.AttemptID != original.AttemptID || live.State != contract.AttemptRunning || !live.LeaseLive || live.Result != nil ||
+		live.LeaseExpiresAt.Before(committed.LeaseExpiresAt) {
 		t.Fatalf("attempt did not survive original expiry while completion was unavailable: job=%+v attempt=%+v error=%v", stillActive, live, err)
 	}
 
 	completionAvailable.Store(true)
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	if err := awaitFixtureCondition(ctx, "completion after release", func() bool {
 		completed, err := store.GetJob(t.Context(), job.JobID)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if completed.State == contract.JobSucceeded {
-			break
+			return true
 		}
 		if completed.State == contract.JobFailed {
 			t.Fatalf("job failed after completion became available: current_attempt=%s blocked_completions=%d", completed.CurrentAttemptID, completionRequests.Load())
 		}
 		clock.advance(retryInterval, func(timer *manualTimer) bool { return timer.completionWait })
-		time.Sleep(10 * time.Millisecond)
+		return false
+	}); err != nil {
+		t.Fatal(err)
 	}
 	completed, err := store.GetJob(t.Context(), job.JobID)
 	if err != nil || completed.State != contract.JobSucceeded {
