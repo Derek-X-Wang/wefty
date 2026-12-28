@@ -582,9 +582,13 @@ func TestShortLeaseRenewalKeepsLongProcessAlive(t *testing.T) {
 }
 
 func TestLeaseRenewalContinuesWhileCompletionRetriesPastOriginalExpiry(t *testing.T) {
+	const leaseDuration = 6 * time.Second
+	const renewalInterval = 200 * time.Millisecond
+	const retryInterval = 50 * time.Millisecond
+	clock := newManualClock(time.Now())
 	network := plain.NewNetwork()
 	serverFabric := network.NewFabric(fabric.Identity{NodeID: "control-plane"})
-	store, err := l1.OpenStore(filepath.Join(t.TempDir(), "completion-retry.sqlite"), l1.StoreOptions{LeaseDuration: 6 * time.Second})
+	store, err := l1.OpenStore(filepath.Join(t.TempDir(), "completion-retry.sqlite"), l1.StoreOptions{Clock: clock, LeaseDuration: leaseDuration})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -594,22 +598,29 @@ func TestLeaseRenewalContinuesWhileCompletionRetriesPastOriginalExpiry(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	listener, err := serverFabric.Listen("tcp", "wefty://control-plane")
+
+	// Queue before Agent.Run so no idle claim tick has to move the clock.
+	directory := t.TempDir()
+	truePath, err := exec.LookPath("true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, _, err := store.CreateJob(t.Context(), contract.JobSpec{
+		SchemaVersion: contract.SchemaVersionV1, DispatchKey: "completion-retry", Kind: "process", Class: contract.JobClassOneShot, RoutingTags: []string{"linux"},
+		Execution: contract.ExecutionSpec{
+			Executable: contract.ExecutableSpec{Path: truePath}, Argv: []string{"true"},
+			WorkingDirectory: directory, HandoffDirectory: directory,
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var completionAvailable atomic.Bool
 	var completionRequests atomic.Int32
-	var renewalRequests atomic.Int32
 	completionBlocked := make(chan struct{}, 1)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/lease") {
-			renewalRequests.Add(1)
-		}
-		if strings.HasSuffix(r.URL.Path, "/complete") {
+		if strings.Contains(r.URL.Path, "/"+job.JobID+"/") && strings.HasSuffix(r.URL.Path, "/complete") && !completionAvailable.Load() {
 			completionRequests.Add(1)
-		}
-		if strings.HasSuffix(r.URL.Path, "/complete") && !completionAvailable.Load() {
 			select {
 			case completionBlocked <- struct{}{}:
 			default:
@@ -623,11 +634,20 @@ func TestLeaseRenewalContinuesWhileCompletionRetriesPastOriginalExpiry(t *testin
 		}
 		l1Server.Handler().ServeHTTP(w, r)
 	})
+	listener, err := serverFabric.Listen("tcp", "wefty://control-plane")
+	if err != nil {
+		t.Fatal(err)
+	}
 	httpServer := &http.Server{Handler: handler}
 	served := make(chan error, 1)
 	go func() { served <- httpServer.Serve(listener) }()
 	defer func() {
-		_ = httpServer.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), testwait.Bound)
+		defer cancel()
+		if err := httpServer.Shutdown(ctx); err != nil {
+			t.Errorf("join completion retry L1 handlers: %v", err)
+			_ = httpServer.Close()
+		}
 		if err := <-served; err != nil && !errors.Is(err, http.ErrServerClosed) {
 			t.Errorf("serve completion retry L1: %v", err)
 		}
@@ -637,95 +657,114 @@ func TestLeaseRenewalContinuesWhileCompletionRetriesPastOriginalExpiry(t *testin
 	nodeAgent, err := New(Config{
 		HandoffRoot: t.TempDir(),
 		Fabric:      agentFabric, ControlPlaneAddress: "wefty://control-plane",
-		NodeID: "stable-node", BootSessionID: "boot-completion-retry", Version: "test",
+		NodeID: "stable-node", BootSessionID: "boot-completion-retry", Version: "test", Clock: clock,
 		Capabilities:      map[string]bool{"kind:process": true},
 		HeartbeatInterval: time.Second, ClaimInterval: 5 * time.Millisecond,
-		RenewalInterval: 200 * time.Millisecond, LogRetryInterval: 50 * time.Millisecond,
+		RenewalInterval: renewalInterval, LogRetryInterval: retryInterval,
 		LogSpoolDirectory: t.TempDir(),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer nodeAgent.Close()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	agentDone := make(chan error, 1)
 	go func() { agentDone <- nodeAgent.Run(ctx) }()
+	defer func() {
+		completionAvailable.Store(true)
+		cancel()
+		if err := <-agentDone; err != nil {
+			t.Errorf("agent Run() = %v", err)
+		}
+	}()
 
-	directory := t.TempDir()
-	truePath, err := exec.LookPath("true")
-	if err != nil {
-		cancel()
+	testwait.Receive(t, "blocked completion", completionBlocked)
+	attempt := func() l1.Attempt {
+		attempts, err := store.ListJobAttempts(t.Context(), job.JobID)
+		if err != nil || len(attempts) != 1 {
+			t.Fatalf("expected one attempt: %+v %v", attempts, err)
+		}
+		return attempts[0]
+	}
+	original := attempt()
+	if !original.LeaseLive || !original.LeaseExpiresAt.Equal(clock.Now().Add(leaseDuration)) {
+		t.Fatalf("initial lease = %+v", original)
+	}
+	// Move within the original lease only after the renewal worker is waiting.
+	// Keep a meaningful margin in the renewed lease for the later expiry check.
+	if err := awaitFixtureCondition(ctx, "renewal wait", func() bool {
+		return clock.renewalWaitArmed(clock.Now().Add(renewalInterval))
+	}); err != nil {
 		t.Fatal(err)
 	}
-	job, _, err := store.CreateJob(context.Background(), contract.JobSpec{
-		SchemaVersion: contract.SchemaVersionV1, DispatchKey: "completion-retry", Kind: "process", Class: contract.JobClassOneShot, RoutingTags: []string{"linux"},
-		Execution: contract.ExecutionSpec{
-			Executable: contract.ExecutableSpec{Path: truePath}, Argv: []string{"true"},
-			WorkingDirectory: directory, HandoffDirectory: directory,
-		},
-	})
-	if err != nil {
-		cancel()
+	clock.Advance(2 * time.Second)
+	if err := awaitFixtureCondition(ctx, "committed completion-phase renewal", func() bool {
+		// After the clock jump consumed the first wait, the next regular
+		// wait marks a successful response and local watchdog renewal.
+		if clock.renewalWaitArmed(clock.Now().Add(renewalInterval)) {
+			return true
+		}
+		// A canceled RPC can arm a transient retry. Drive that wait without
+		// advancing time while the real HTTP/SQLite operation is in flight.
+		clock.advance(retryInterval, func(timer *manualTimer) bool { return timer.renewalWait })
+		return false
+	}); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-completionBlocked:
-	case <-time.After(testwait.Bound):
-		cancel()
-		t.Fatal("agent did not reach blocked completion")
+	// Read the real committed L1 row, including its identity and deadline.
+	committed := attempt()
+	if committed.AttemptID != original.AttemptID || !committed.LeaseLive || !committed.LeaseExpiresAt.After(original.LeaseExpiresAt) {
+		t.Fatalf("renewal was not committed for original attempt: original=%+v committed=%+v", original, committed)
 	}
-	time.Sleep(7500 * time.Millisecond)
-	if _, err := store.Reconcile(context.Background()); err != nil {
-		cancel()
+	// Observe a real retry of the rejected completion. If its timer was
+	// armed after the clock jump, drive that specific wait as well.
+	if err := awaitFixtureCondition(ctx, "completion retry", func() bool {
+		if completionRequests.Load() >= 2 {
+			return true
+		}
+		clock.advance(retryInterval, func(timer *manualTimer) bool { return timer.completionWait })
+		return false
+	}); err != nil {
 		t.Fatal(err)
 	}
-	stillActive, err := store.GetJob(context.Background(), job.JobID)
-	if err != nil {
-		cancel()
+	pastOriginal := original.LeaseExpiresAt.Add(time.Millisecond)
+	if !clock.Now().Before(pastOriginal) || !pastOriginal.Before(committed.LeaseExpiresAt) {
+		t.Fatalf("cannot cross original expiry within renewed lease: now=%s target=%s expiry=%s", clock.Now(), pastOriginal, committed.LeaseExpiresAt)
+	}
+	clock.Advance(pastOriginal.Sub(clock.Now()))
+	if _, err := store.Reconcile(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if stillActive.State == contract.JobFailed {
-		cancel()
-		t.Fatal("attempt expired while completion was retrying")
+	stillActive, err := store.GetJob(t.Context(), job.JobID)
+	live := attempt()
+	if err != nil || stillActive.State != contract.JobRunning || stillActive.CurrentAttemptID != original.AttemptID ||
+		live.AttemptID != original.AttemptID || live.State != contract.AttemptRunning || !live.LeaseLive || live.Result != nil {
+		t.Fatalf("attempt did not survive original expiry while completion was unavailable: job=%+v attempt=%+v error=%v", stillActive, live, err)
 	}
-	// Let the renewal loop establish a fresh lease margin after the explicit
-	// reconciliation boundary, rather than releasing completion at the edge of
-	// the lease that happened to be current during the check above.
-	time.Sleep(time.Second)
-	if _, err := store.Reconcile(context.Background()); err != nil {
-		cancel()
-		t.Fatal(err)
-	}
-	stillActive, err = store.GetJob(context.Background(), job.JobID)
-	if err != nil || stillActive.State == contract.JobFailed {
-		cancel()
-		t.Fatalf("attempt did not survive the renewed completion-retry window: state %q error %v", stillActive.State, err)
-	}
+
 	completionAvailable.Store(true)
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		completed, err := store.GetJob(context.Background(), job.JobID)
+		completed, err := store.GetJob(t.Context(), job.JobID)
 		if err != nil {
-			cancel()
 			t.Fatal(err)
 		}
 		if completed.State == contract.JobSucceeded {
 			break
 		}
 		if completed.State == contract.JobFailed {
-			cancel()
-			t.Fatalf("job failed after completion became available: current_attempt=%s now=%s renewals=%d completions=%d", completed.CurrentAttemptID, time.Now(), renewalRequests.Load(), completionRequests.Load())
+			t.Fatalf("job failed after completion became available: current_attempt=%s blocked_completions=%d", completed.CurrentAttemptID, completionRequests.Load())
 		}
+		clock.advance(retryInterval, func(timer *manualTimer) bool { return timer.completionWait })
 		time.Sleep(10 * time.Millisecond)
 	}
-	completed, err := store.GetJob(context.Background(), job.JobID)
+	completed, err := store.GetJob(t.Context(), job.JobID)
 	if err != nil || completed.State != contract.JobSucceeded {
-		cancel()
 		t.Fatalf("completion retry result = state %q error %v", completed.State, err)
 	}
-	cancel()
-	if err := <-agentDone; err != nil {
-		t.Fatalf("agent Run() = %v", err)
+	settled := attempt()
+	if settled.AttemptID != original.AttemptID || settled.State != contract.AttemptSucceeded || settled.Result == nil || settled.Result.ExitCode == nil || *settled.Result.ExitCode != 0 {
+		t.Fatalf("original attempt did not complete successfully: %+v", settled)
 	}
 }
 
