@@ -238,6 +238,56 @@ func TestFleetDoctorFailuresKeepIndependentFileChecks(t *testing.T) {
 	}
 }
 
+func TestFleetDoctorLaunchAgentsModes(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		mode            os.FileMode
+		foreign, linked bool
+		ok              bool
+	}{
+		{name: "setup mode", mode: 0755, ok: true},
+		{name: "owner only", mode: 0700, ok: true},
+		{name: "owner only, foreign owner", mode: 0700, foreign: true},
+		{name: "owner only, linked", mode: 0700, linked: true},
+		{name: "group readable", mode: 0750},
+		{name: "search only", mode: 0711},
+		{name: "group writable", mode: 0775},
+		{name: "world writable", mode: 0777},
+		{name: "not writable", mode: 0500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := healthyDoctorFixture(t, serviceplan.Join)
+			paths, _ := resolveSetupPaths(f.home)
+			f.host.euid = os.Geteuid()
+			if tc.foreign {
+				f.host.euid++
+			}
+			if err := os.Chmod(paths.launchAgents, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(paths.launchAgents, 0700) })
+			if tc.linked {
+				if err := os.Rename(paths.launchAgents, paths.launchAgents+"-real"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(paths.launchAgents+"-real", paths.launchAgents); err != nil {
+					t.Fatal(err)
+				}
+			}
+			report, err := runFleetDoctor(t.Context(), f.host, globalOptions{}, paths, serviceplan.Join)
+			severity := ""
+			for _, finding := range report.Findings {
+				if finding.Check == "path:"+paths.launchAgentsRel {
+					severity = finding.Severity
+				}
+			}
+			if tc.ok != (severity == "ok") || tc.ok != report.Healthy || tc.ok != (err == nil) {
+				t.Fatalf("mode %04o: severity=%q err=%v report=%+v", tc.mode, severity, err, report)
+			}
+		})
+	}
+}
+
 func damageDoctorAPI(f *setupFixture, path string, status int, body func(connprofile.Profile) any) {
 	original := f.host.fleetClients
 	f.host.fleetClients = func(ctx context.Context, paths setupPaths, p connprofile.Profile) (*apiClients, error) {

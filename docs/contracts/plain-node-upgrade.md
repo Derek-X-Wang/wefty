@@ -925,6 +925,25 @@ unverified, even when ordinary Node capacity looks healthy. Legacy compatibility
 requires absent enrollment, not merely absent observations. An incomplete
 receipt is not converted to success using an old activation or renewal reply.
 
+A completed plain-to-join conversion retires the generation catalog but keeps
+`upgrade-rolling.json` unchanged. The fleet control plane never knew that
+generation, so its Node cannot confirm the receipt's candidate. Status and
+doctor treat the receipt as history, with the ordinary output of an install
+without a rolling receipt, only when all of these agree:
+
+- the receipt phase is `complete`, its recovery state is settled and its
+  promotion evidence is consistent;
+- the committed join profile, role receipt and setup record name the same Node
+  ID and bind the conversion history digest, with no active conversion record;
+- no active generation catalog or pending maintenance journal remains;
+- the private `agent-generation-history-<id>` archive for the receipt's exact
+  candidate holds that primary, and its conversion audit matches the catalog.
+
+This check takes no lock and writes nothing. It needs neither the retired
+conversion record nor the plain history, which the owner may move or delete. It
+also covers installations converted by an earlier build. In-flight, corrupt,
+foreign or unproven receipts keep their existing findings and exit.
+
 Each generation contains its Node and generation identity, role, version,
 `age_ns`, `retirement_started_at`, `selected_protocol`, `remaining_run_ids`,
 `remaining_attempt_ids`, `unledgered_attempt_ids`, `renewal_health`,

@@ -34,9 +34,13 @@ type conversionFixture struct {
 	originals    map[string]string
 }
 
-func newConversionFixture(t *testing.T) *conversionFixture {
+// Each prepare function changes the empty home before plain setup runs.
+func newConversionFixture(t *testing.T, prepare ...func(home string)) *conversionFixture {
 	t.Helper()
 	f, e, prompts := newJoinFixture(t)
+	for _, change := range prepare {
+		change(f.home)
+	}
 	plainHost := f.host
 	plainHost.launchctl = f.launchd.run
 	if _, err := runSetup(t.Context(), plainHost, setupRequest{nodeID: "studio-0123abcd"}); err != nil {

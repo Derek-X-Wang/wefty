@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/Derek-X-Wang/wefty/internal/agentinstall"
 	"github.com/Derek-X-Wang/wefty/internal/durable"
 	"github.com/Derek-X-Wang/wefty/internal/serviceplan"
 )
@@ -36,6 +37,39 @@ func plainConversionCompleted(paths setupPaths, conversion *plainConversion) (bo
 		return false, errors.New("completed conversion disagrees with its committed join receipt")
 	}
 	return true, nil
+}
+
+// convertedRollingReceipt reports whether a completed rolling receipt describes
+// the primary that a committed conversion retired. Such a receipt is history of
+// the old plain authority; the fleet control plane never knew its generation.
+// The committed join binds the Node and history, and the generation archive
+// binds the exact primary. Any missing or different link leaves the receipt
+// unverified. The receipt itself stays in place, unchanged.
+func convertedRollingReceipt(paths setupPaths, receipt *upgradeRollingReceipt) (bool, error) {
+	if receipt.Phase != "complete" || !settledRollingReceipt(receipt) || inconsistentRollingActivation(receipt) {
+		return false, nil
+	}
+	stage, err := readFleetSetupRecord(paths)
+	if err != nil || stage == nil || stage.ConversionHistoryDigest == "" {
+		return false, err
+	}
+	// An active conversion record means retirement can still be interrupted.
+	conversion, err := readPlainConversion(paths)
+	if err != nil || conversion != nil {
+		return false, err
+	}
+	_, manifest, err := readFleetUpgradeInstall(paths, serviceplan.Join)
+	if err != nil {
+		return false, err
+	}
+	if stage.NodeID != receipt.NodeID || manifest.History.Directory != filepath.Join(paths.data, plainHistoryFolder, receipt.NodeID) {
+		return false, nil
+	}
+	catalog, err := (agentinstall.Store{Data: paths.data, LaunchAgents: paths.launchAgents}).ReadConvertedDiagnostic(receipt.Candidate.ID)
+	if err != nil {
+		return false, err
+	}
+	return catalog.NodeID == receipt.NodeID, nil
 }
 
 func retireCompletedPlainConversion(paths setupPaths) (resultErr error) {

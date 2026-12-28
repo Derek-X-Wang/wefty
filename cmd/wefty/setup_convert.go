@@ -710,6 +710,22 @@ func runPlainConversion(ctx context.Context, host setupHost, request setupReques
 			return report, err
 		}
 	}
+	// Joining publishes a private installation, but plain setup keeps the mode of
+	// a folder that already existed. Narrow it only here: before the history
+	// boundary a rollback must leave the plain install as it was, and every
+	// forward resume repeats this step.
+	change, note, err := makeConversionConfigPrivate(root, paths, os.Geteuid())
+	defer func() {
+		if change != "" {
+			report.Changes = append(report.Changes, change)
+		}
+		if note != "" {
+			report.Notes = append(report.Notes, note)
+		}
+	}()
+	if err != nil {
+		return report, err
+	}
 	// Stop does not remove definitions after commit: the node now belongs to join.
 	request.nodeID = record.NodeID
 	request.convertPlain = false
@@ -718,6 +734,94 @@ func runPlainConversion(ctx context.Context, host setupHost, request setupReques
 		resultErr = upgradeGenerationStore(host, paths, op).FinishMaintenance()
 	}
 	return report, resultErr
+}
+
+// makeConversionConfigPrivate narrows only a folder proven to be wefty's own
+// configuration folder. Setup accepts links inside home, so this folder can
+// also be another installation folder that must stay 0755. History is already
+// committed here: such a folder keeps its mode and returns a note, never an
+// error that would strand the conversion.
+//
+// configRel is already spelled without links, so a link anywhere below the held
+// home folder is a later replacement. The mode changes only through the
+// descriptor that was checked; parents and contents stay unchanged.
+func makeConversionConfigPrivate(root *os.Root, paths setupPaths, uid int) (change, note string, err error) {
+	held := root
+	for _, component := range strings.Split(paths.configRel, string(filepath.Separator)) {
+		before, err := held.Lstat(component)
+		if err != nil {
+			return "", "", err
+		}
+		if !before.IsDir() {
+			return "", "", errors.New("conversion configuration folder and its parents must be real directories; restore them, then resume conversion")
+		}
+		next, err := held.OpenRoot(component)
+		if err != nil {
+			return "", "", err
+		}
+		defer next.Close()
+		opened, err := next.Stat(".")
+		if err != nil {
+			return "", "", err
+		}
+		if !os.SameFile(before, opened) {
+			return "", "", errors.New("conversion configuration folder changed during inspection; resume conversion")
+		}
+		held = next
+	}
+	folder, err := held.Open(".")
+	if err != nil {
+		return "", "", err
+	}
+	defer folder.Close()
+	info, err := folder.Stat()
+	if err != nil {
+		return "", "", err
+	}
+	mode := info.Mode().Perm()
+	if mode == 0700 {
+		return "", "", nil
+	}
+	if reason := conversionConfigNotDedicated(root, paths, info, uid); reason != "" {
+		return "", fmt.Sprintf("kept mode %04o on the configuration folder: %s; conversion sets 0700 only on a separate folder", mode, reason), nil
+	}
+	if err := folder.Chmod(0700); err != nil {
+		return "", "", err
+	}
+	return fmt.Sprintf("set the configuration folder mode to 0700 (was %04o)", mode), "", folder.Sync()
+}
+
+// conversionConfigNotDedicated says why the opened configuration folder is not
+// proven to be only that. It compares file identities, because a link or a
+// different letter case can give one folder two names.
+func conversionConfigNotDedicated(root *os.Root, paths setupPaths, config fs.FileInfo, uid int) string {
+	if !setupFolderOwnedBy(config, uid) {
+		return "it belongs to another user"
+	}
+	// A linked parent still holds a folder named for wefty. A link in place of
+	// that folder can lead to any folder, so its target is not proven.
+	named, err := os.Lstat(filepath.Join(paths.home, setupFolders.config))
+	if err != nil || !os.SameFile(named, config) {
+		return "~/.config/wefty is a link or was replaced"
+	}
+	folders := append([]string{paths.binRel, paths.dataRel, paths.logsRel, paths.launchAgentsRel}, paths.nodeDataFolders...)
+	folders = append(folders, paths.skillTargets...)
+	for _, folder := range folders {
+		// A private parent closes every folder below it, so compare those too.
+		for name := folder; name != "."; name = filepath.Dir(name) {
+			info, err := root.Stat(name)
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return "another installation folder cannot be compared with it"
+			}
+			if os.SameFile(info, config) {
+				return "it is or contains another installation folder"
+			}
+		}
+	}
+	return ""
 }
 
 func stopPlainConversion(ctx context.Context, host setupHost, r *plainConversion, steps ...func(string) error) error {

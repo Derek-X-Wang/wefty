@@ -35,7 +35,9 @@ file kind and permissions. They never read state payloads, open a backend, acqui
 its ownership lock, or open an authority database. Files, recorded PATH and
 skills remain inspectable when services are down. PATH checks locate tools but
 never run them. Required private install folders use `0700`; shared binary,
-per-user service and skill folders retain setup's `0755` modes.
+per-user service and skill folders retain setup's `0755` modes. On macOS,
+doctor also accepts `~/Library/LaunchAgents` with mode `0700` when it is a real
+folder owned by the installation's user. No other mode is accepted.
 
 Only the running client service supplies live client identity and outbound
 transport. There is no direct-state fallback and no person identity probe.

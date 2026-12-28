@@ -479,6 +479,29 @@ historical authority.
 
 Forward setup removes the old active profile and plain receipt, retires the old
 claim receipt without replaying it against the fleet, and records `joining`.
+Before the join stage, conversion sets its own configuration folder to `0700`,
+the mode fleet doctor requires, because plain setup keeps the mode of a folder
+that already existed. The report names this change. Conversion changes the mode
+only when all of these are true for the opened folder:
+
+- it belongs to the user;
+- `~/.config/wefty` is this real folder. A linked parent, such as `~/.config`,
+  is accepted; a link in place of `wefty` is not;
+- it is not another installation folder (binaries, data, logs, LaunchAgents,
+  node data or a skill copy), and it does not contain one. This compares file
+  identities, not names.
+
+Otherwise conversion keeps the original mode, adds a note to the report and
+continues, because history is already committed and the shared folder can need
+`0755`. Fleet doctor's rules do not change, so its folder findings stay what
+they were without this step: one path that is also the binary or a skill folder
+is checked for `0755`; every other configuration folder needs `0700`. If a
+folder in the resolved path is replaced by a link while conversion runs,
+conversion stops before any mode change and can resume. It changes no parent
+folder, file or other installation folder. This happens only after the history
+boundary, so a pre-history rollback keeps the original mode, and each forward
+resume repeats it.
+
 It then uses the existing join stage: node agent → client → optional person,
 each saved before the next enrolment; peer verification; complete profile;
 role receipt; then node agent and client service activation. No old L1/L3
