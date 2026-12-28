@@ -4,6 +4,7 @@ package workspacefile
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io/fs"
 	"strings"
@@ -31,6 +32,8 @@ const (
 // read methods do not expose a compressed-byte budget.
 //
 // An error always returns nil bytes, including after a failed blob verification.
+// Only an absent entry in a verified tree matches fs.ErrNotExist. A missing
+// backing object for a trusted reference matches workspaceblob.ErrIntegrity.
 func ReadFile(store *workspaceblob.Store, root workspaceblob.Tree, references map[string]workspaceblob.ObjectRef, components []string) ([]byte, error) {
 	if store == nil || len(components) == 0 || len(components) > maxPathComponents {
 		return nil, workspaceblob.ErrInvalid
@@ -52,6 +55,9 @@ func ReadFile(store *workspaceblob.Store, root workspaceblob.Tree, references ma
 		remaining -= ref.Size
 		entries, err := store.GetTree(workspaceblob.Tree(ref))
 		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil, fmt.Errorf("%w: missing path tree: %v", workspaceblob.ErrIntegrity, err)
+			}
 			return nil, fmt.Errorf("verify path tree: %w", err)
 		}
 		var child workspaceblob.TreeEntry
@@ -80,6 +86,9 @@ func ReadFile(store *workspaceblob.Store, root workspaceblob.Tree, references ma
 	}
 	var body bytes.Buffer
 	if err := store.Get(ref, &body); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("%w: missing file object: %v", workspaceblob.ErrIntegrity, err)
+		}
 		return nil, fmt.Errorf("verify file: %w", err)
 	}
 	return body.Bytes(), nil

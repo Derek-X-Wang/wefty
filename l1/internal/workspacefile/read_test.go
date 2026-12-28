@@ -98,6 +98,8 @@ func TestReadFile(t *testing.T) {
 				t.Helper()
 				if got, err := ReadFile(store, root, refs, path); got != nil || !errors.Is(err, want) {
 					t.Errorf("ReadFile(%q) = %q, %v; want nil, %v", path, got, err, want)
+				} else if want != fs.ErrNotExist && errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("ReadFile(%q) unexpectedly reports path absence: %v", path, err)
 				}
 			}
 			deep := make([]string, maxPathComponents+1)
@@ -161,15 +163,15 @@ func TestReadFile(t *testing.T) {
 			if err := os.Remove(objectPath(file.OID)); err != nil {
 				t.Fatal(err)
 			}
-			assertFailure(root, refs, path, fs.ErrNotExist)
+			assertFailure(root, refs, path, workspaceblob.ErrIntegrity)
 			if err := os.Remove(objectPath(dir.OID)); err != nil {
 				t.Fatal(err)
 			}
-			assertFailure(root, refs, path, fs.ErrNotExist)
+			assertFailure(root, refs, path, workspaceblob.ErrIntegrity)
 			if err := os.Remove(objectPath(root.OID)); err != nil {
 				t.Fatal(err)
 			}
-			assertFailure(root, refs, path, fs.ErrNotExist)
+			assertFailure(root, refs, path, workspaceblob.ErrIntegrity)
 		})
 	}
 }
