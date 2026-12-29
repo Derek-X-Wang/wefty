@@ -528,7 +528,7 @@ func runSetup(ctx context.Context, host setupHost, request setupRequest) (setupR
 		if request.abandonConversion {
 			flag = "--abandon-conversion"
 		}
-		return setupReport{}, fmt.Errorf("plain conversion is Mac-only; %s is not supported on Linux", flag)
+		return setupReport{}, fmt.Errorf("plain conversion is Mac-only; %s is not supported on Linux. Linux migration is blocked because setup cannot prove the destination authorizes the exact existing Node ID to join. Fresh Linux setup is separate", flag)
 	}
 	if request.convertPlain && request.role != "join" {
 		return setupReport{}, usageError("--convert-plain requires --role join")
