@@ -138,8 +138,20 @@ func TestOfflineServiceRemovalStaysPending(t *testing.T) {
 
 func TestForceForgetLeavesCleanupStandingForReturningNode(t *testing.T) {
 	harness := newAcceptanceHarness(t)
-	created := harness.submitEchoService(t, reservePort(t))
-	harness.waitForJobState(t, created.JobID, contract.JobClassService, contract.JobRunning, 5*time.Second)
+	port := reservePort(t)
+	created := harness.submitEchoService(t, port)
+	// Lease renewal can mark a process service running before its Guardian's
+	// group identity is durable. Published health follows that record and the
+	// fenced readiness acknowledgement for the attempt.
+	health := waitForHealth(t, harness.publishedHTTPClient(t, port), "http://published-service.invalid", harness.agent)
+	running := harness.waitForJobState(t, created.JobID, contract.JobClassService, contract.JobRunning, 5*time.Second)
+	if running.ServiceJob == nil || running.Ready == nil || !*running.Ready || running.CurrentAttemptID == "" ||
+		len(running.Attempts) != 1 || running.Attempts[0].AttemptID != running.CurrentAttemptID {
+		t.Fatalf("force-forget fixture needs a single published current attempt: %#v", running)
+	}
+	if health.ServiceDirectory != filepath.Join(managedServiceRoot(harness, created.JobID), "data") {
+		t.Fatalf("force-forget health returned an unexpected service directory: %q", health.ServiceDirectory)
+	}
 	harness.agent.kill(t)
 
 	var pending l1.Job
