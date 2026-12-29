@@ -1336,6 +1336,17 @@ the joined Mac's sleep and FileVault checks, every policy line that doctor
 leaves `NOT-RUN`, and everything listed as deferred above. This path ends
 here.
 
+## Historical receipt: older plain Mac into a Linux authority
+
+This is a record of one past event, not a procedure. One attended,
+machine-only join of an earlier plain Mac into an existing Linux authority
+completed. Its first self-check and smoke passed. Status recovered after a
+stale completion record was moved aside. Doctor still refused with exit 12
+because of the existing configuration directory mode. Remote disconnect,
+reboot and unattended acceptance are NOT-RUN. The later source follow-up was
+not deployed on that Mac and does not repair an existing configuration
+directory. See the [full receipt](../acceptance/linux-authority-plain-mac.md).
+
 ## Evidence to record
 
 Post this on issue #903. Record commands and exit codes. Do not record keys,
