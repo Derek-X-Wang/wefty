@@ -383,11 +383,26 @@ func TestSetupLinuxRefusalsLeaveHomeUntouched(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "Mac-only") {
 				t.Fatal("missing Linux refusal", err)
 			}
+			if r.convertPlain && (!strings.Contains(err.Error(), "cannot prove the destination authorizes the exact existing Node ID to join") || !strings.Contains(err.Error(), "Fresh Linux setup is separate")) {
+				t.Fatal("missing Linux migration reason", err)
+			}
 			if !reflect.DeepEqual(before, snapshotLinuxHome(t, f.home)) || len(s.calls) > 0 {
 				t.Fatal("refusal mutated or inspected services")
 			}
 		})
 	}
+	t.Run("join over existing node", func(t *testing.T) {
+		f, e, prompts, s := newLinuxFleetFixture(t, "join")
+		writeExecFile(t, filepath.Join(f.home, ".config", "wefty", "node.json"), `{"version":1,"node_id":"studio-0123abcd"}`)
+		before := snapshotLinuxHome(t, f.home)
+		_, err := runSetup(t.Context(), f.host, linuxSetupRequest(t, "join"))
+		if err == nil || !strings.Contains(err.Error(), "existing plain installation") || !strings.Contains(err.Error(), "cannot prove the destination authorizes the exact existing Node ID to join") || !strings.Contains(err.Error(), "Fresh Linux setup is separate") {
+			t.Fatal("missing Linux migration refusal", err)
+		}
+		if !reflect.DeepEqual(before, snapshotLinuxHome(t, f.home)) || len(s.calls) > 0 || len(e.roles) > 0 || prompts.Len() > 0 {
+			t.Fatal("refusal changed home or reached services or enrollment")
+		}
+	})
 	for _, stage := range []bool{false, true} {
 		t.Run(fmt.Sprint("removal/", stage), func(t *testing.T) {
 			f, _, _, s := newLinuxFleetFixture(t, "join")

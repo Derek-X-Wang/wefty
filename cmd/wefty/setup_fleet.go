@@ -157,7 +157,7 @@ func selectSetupRole(paths setupPaths, requested string) (serviceplan.Role, erro
 		// old participants. An existing plain install is never a conversion.
 		for _, path := range []string{paths.profile, paths.nodeConfig, filepath.Join(paths.config, setupManifestName), filepath.Join(paths.data, "l1.sqlite"), filepath.Join(paths.data, "l3.sqlite")} {
 			if _, err := os.Lstat(path); err == nil {
-				return "", errors.New("setup refuses recorded fleet role without its resume record, or a fleet role over an existing plain installation; restore missing fleet records; for an existing plain install use --role join --join-code CODE --convert-plain on Mac, or a fresh install on Linux")
+				return "", errors.New("setup refuses recorded fleet role without its resume record, or a fleet role over an existing plain installation; restore missing fleet records; for an existing plain install use --role join --join-code CODE --convert-plain on Mac. Linux migration is blocked because setup cannot prove the destination authorizes the exact existing Node ID to join. Fresh Linux setup is separate")
 			} else if !errors.Is(err, fs.ErrNotExist) {
 				return "", err
 			}

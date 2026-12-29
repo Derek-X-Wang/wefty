@@ -561,7 +561,9 @@ Linux supports the same staged control-plane and join setup, enrollment order,
 ordered publication, saved-identity readiness and authenticated L1/L3 peer
 probes as Mac fleet setup. It never uses sudo, changes groups, installs system
 units or configures an OCI helper. Plain setup and `--convert-plain` remain
-Mac-only. Both staged and committed Linux fleet removal refuse, as Mac fleet
+Mac-only. Linux migration remains blocked because setup cannot prove the
+destination authorizes the exact existing Node ID to join. Fresh Linux setup is
+separate. Both staged and committed Linux fleet removal refuse, as Mac fleet
 removal does, until removal can retain participant records with their state.
 `--with-person` remains available on joining Linux installations and warns that
 it is meant for the owner's laptop. The warning is printed before browser sign-in
