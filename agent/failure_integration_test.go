@@ -4420,7 +4420,7 @@ var claimWaitFunction = runtime.FuncForPC(reflect.ValueOf((*agentSession).waitFo
 var renewalWaitFunction = runtime.FuncForPC(reflect.ValueOf((*attemptLifecycle).renewalLoop).Pointer()).Name()
 
 // completionWaitFunction identifies the completion delivery retry timer.
-var completionWaitFunction = runtime.FuncForPC(reflect.ValueOf((*attemptLifecycle).completeWithRetryMode).Pointer()).Name()
+var completionWaitFunction = runtime.FuncForPC(reflect.ValueOf((*attemptLifecycle).retryCompletion).Pointer()).Name()
 
 // newTimerCaller names the function that called manualClock.NewTimer.
 func newTimerCaller() string {

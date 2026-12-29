@@ -882,8 +882,11 @@ in-flight completion, an abandoned request is routed like pending evidence: hand
 off while recovery is running, or deliver the unchanged persisted request inline
 when recovery is stopping. Once the caller's context is canceled, this rule
 applies whether the abandoned completion result or shutdown wins the lifecycle's
-select. A delivery verdict or local persistence failure keeps its own meaning;
-only an abandoned request is retried. This does not extend log
+select. When ordinary shutdown abandons a completion with no pending logs and
+recovery is stopping, inline delivery joins late appends and drains logs, then
+retries transient completion replies (including Run ledger backoff) within the
+same operation timeout. A delivery verdict or local persistence failure keeps
+its own meaning; only an abandoned request is retried. This does not extend log
 finalization. If inline delivery is incomplete, durable evidence stays on disk
 for delivery on the next start, when L1 may already have settled the attempt by
 lease expiry and can accept completion only as late evidence. Cancellation and
@@ -901,9 +904,9 @@ Attempt-authority refusal seals evidence. A permanent body refusal instead
 leaves live evidence for recovery, which seals it on refusal. Node-session
 refusal retains evidence; replay parks stop-and-escalate refusals on its slow
 recheck schedule. Live delivery owns transient retries, run-ledger backoff,
-and cancellation-abandonment provenance. Replay makes one pass and lets its
-scheduler retry. A local persistence failure has no L1 verdict, even after L1
-answered the request; it cannot acknowledge, seal, or abandon delivery.
+and cancellation-abandonment provenance. Background replay makes one pass and
+lets its scheduler retry. A local persistence failure has no L1 verdict, even
+after L1 answered the request; it cannot acknowledge, seal, or abandon delivery.
 A short source-pattern guard pins the durable effects to this step and replay's
 log path, with counted, named persistence exceptions.
 
