@@ -939,7 +939,14 @@ func (lifecycle *attemptLifecycle) execute(ctx context.Context, claim l1.Claim, 
 			if isAbandoned {
 				reconcileCompletion = true
 				recoveryContext, cancelRecovery := context.WithTimeout(context.WithoutCancel(ctx), lifecycle.dependencies.client.operationTimeout)
-				completionFailure.err = lifecycle.dependencies.outbox.recoverShutdownAttempt(recoveryContext, lifecycle.dependencies.client, claim)
+				if !outcome.logsPending && cause == context.Canceled && abandoned.cause == context.Canceled {
+					// Workload return can win the select just as ordinary shutdown
+					// cancels delivery. Keep the same bounded transient retries as
+					// shutdown before workload return, after joining ordered logs.
+					completionFailure.err = lifecycle.recoverShutdownCompletionWithRetry(recoveryContext, claim)
+				} else {
+					completionFailure.err = lifecycle.dependencies.outbox.recoverShutdownAttempt(recoveryContext, lifecycle.dependencies.client, claim)
+				}
 				cancelRecovery()
 				completionFailure.destination = classifyAgentProtocolError(completionFailure.err).destination
 			}
@@ -1060,11 +1067,29 @@ func (lifecycle *attemptLifecycle) completeWithRetryMode(ctx context.Context, cl
 	}
 	attempt := logSpoolAttempt{jobID: claim.Job.JobID, attemptID: claim.Lease.AttemptID,
 		fencingToken: claim.Lease.FencingToken, kind: claim.Job.Spec.Kind, class: claim.Job.Spec.Class}
+	return lifecycle.retryCompletion(ctx, claim, func() completionVerdict {
+		return outbox.deliverCompletion(ctx, lifecycle.dependencies.client, attempt, request, mode)
+	})
+}
+
+func (lifecycle *attemptLifecycle) recoverShutdownCompletionWithRetry(ctx context.Context, claim l1.Claim) error {
+	outbox, client := lifecycle.dependencies.outbox, lifecycle.dependencies.client
+	attempt := logSpoolAttempt{jobID: claim.Job.JobID, attemptID: claim.Lease.AttemptID,
+		fencingToken: claim.Lease.FencingToken, kind: claim.Job.Spec.Kind, class: claim.Job.Spec.Class}
+	if err := outbox.recoverShutdownLogs(ctx, client, attempt); err != nil {
+		return err
+	}
+	return lifecycle.retryCompletion(ctx, claim, func() completionVerdict {
+		return outbox.deliverRecoveredCompletion(ctx, client, attempt)
+	}).err
+}
+
+func (lifecycle *attemptLifecycle) retryCompletion(ctx context.Context, claim l1.Claim, deliver func() completionVerdict) destinationError {
 	// L1 has committed ledger refusals and still owes revocation. Replays cost
 	// another ledger call, so back off while preserving the identical body.
 	ledgerRefusals := 0
 	for {
-		verdict := outbox.deliverCompletion(ctx, lifecycle.dependencies.client, attempt, request, mode)
+		verdict := deliver()
 		switch verdict.kind {
 		case completionSuppressed:
 			return destinationError{err: errOCIIntentDisabled}

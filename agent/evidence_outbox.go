@@ -677,10 +677,17 @@ func (outbox *evidenceOutbox) recoveryStopped() bool {
 func (outbox *evidenceOutbox) recoverShutdownAttempt(ctx context.Context, client *Client, claim l1.Claim) error {
 	attempt := logSpoolAttempt{jobID: claim.Job.JobID, attemptID: claim.Lease.AttemptID,
 		fencingToken: claim.Lease.FencingToken, kind: claim.Job.Spec.Kind, class: claim.Job.Spec.Class}
+	if err := outbox.recoverShutdownLogs(ctx, client, attempt); err != nil {
+		return err
+	}
+	return outbox.recoverCompletion(ctx, client, attempt)
+}
+
+func (outbox *evidenceOutbox) recoverShutdownLogs(ctx context.Context, client *Client, attempt logSpoolAttempt) error {
 	if err := outbox.waitForLateAppends(ctx, attempt.attemptID); err != nil {
 		return err
 	}
-	return outbox.recoverAttempt(ctx, client, attempt)
+	return outbox.recoverLogs(ctx, client, attempt)
 }
 
 // waitForLateAppends joins redaction tails transferred to process-lifetime
@@ -817,13 +824,15 @@ func (outbox *evidenceOutbox) recoverLogsRetaining(ctx context.Context, client *
 	}
 }
 
-func (outbox *evidenceOutbox) recoverCompletion(ctx context.Context, client *Client, attempt logSpoolAttempt) error {
+// deliverRecoveredCompletion reads the outstanding durable body before each
+// replay, including inline retries. An absent body needs no further request.
+func (outbox *evidenceOutbox) deliverRecoveredCompletion(ctx context.Context, client *Client, attempt logSpoolAttempt) completionVerdict {
 	completion, _, present, err := outbox.spool.durableCompletion(ctx, attempt.attemptID)
 	if err != nil {
-		return &completionPersistenceError{err: err}
+		return completionVerdict{kind: completionLocalFailure, err: &completionPersistenceError{err: err}}
 	}
 	if !present {
-		return nil
+		return completionVerdict{kind: completionDelivered}
 	}
 	request := l1.CompletionRequest{
 		FencingToken: attempt.fencingToken, IdempotencyKey: "completion:" + attempt.attemptID,
@@ -831,7 +840,11 @@ func (outbox *evidenceOutbox) recoverCompletion(ctx context.Context, client *Cli
 		TerminationInitiator: completion.TerminationInitiator,
 		InterruptionReason:   completion.InterruptionReason, InterruptionRequestKey: completion.InterruptionRequestKey,
 	}
-	verdict := outbox.deliverCompletion(ctx, client, attempt, request, completionDeliveryReplay)
+	return outbox.deliverCompletion(ctx, client, attempt, request, completionDeliveryReplay)
+}
+
+func (outbox *evidenceOutbox) recoverCompletion(ctx context.Context, client *Client, attempt logSpoolAttempt) error {
+	verdict := outbox.deliverRecoveredCompletion(ctx, client, attempt)
 	switch verdict.kind {
 	case completionDelivered, completionSuppressed:
 		return nil
