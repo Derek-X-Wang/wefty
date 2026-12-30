@@ -378,6 +378,106 @@ func TestWorkspaceRootSyncsItsResolvedParentBeforeClaim(t *testing.T) {
 	}
 }
 
+func TestOpenExistingWorkspaceRoot(t *testing.T) {
+	refuse := func(t *testing.T, store *Store, path string, want contract.ErrorCode) {
+		t.Helper()
+		root, err := store.openExistingWorkspaceRoot(t.Context(), path)
+		if root != nil {
+			root.Close()
+			t.Fatal("refusal returned a usable Workspace root")
+		}
+		if err == nil || errorCode(err) != want {
+			t.Fatalf("openExistingWorkspaceRoot = %v; want %s", err, want)
+		}
+	}
+
+	t.Run("bound", func(t *testing.T) {
+		f := newWorkspaceFixture(t)
+		marker := filepath.Join(f.path, workspaceRootMarker)
+		before, err := os.Lstat(marker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var createdNS int64
+		if err := f.store.db.QueryRowContext(t.Context(), `SELECT created_ns FROM workspace_root_binding`).Scan(&createdNS); err != nil {
+			t.Fatal(err)
+		}
+
+		root, err := f.store.openExistingWorkspaceRoot(t.Context(), f.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+		if root.store != f.store || root.binding != f.root.binding {
+			t.Fatal("reopened root has a different binding")
+		}
+		assertWorkspaceBinding(t, f.store, f.root.binding)
+		var afterNS int64
+		if err := f.store.db.QueryRowContext(t.Context(), `SELECT created_ns FROM workspace_root_binding`).Scan(&afterNS); err != nil || afterNS != createdNS {
+			t.Fatalf("binding creation time changed: %d, %v", afterNS, err)
+		}
+		if after, err := os.Lstat(marker); err != nil || !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) {
+			t.Fatalf("marker changed: %v, %v", after, err)
+		}
+		if payload, err := os.ReadFile(marker); err != nil || string(payload) != f.root.binding {
+			t.Fatalf("marker bytes changed: %q, %v", payload, err)
+		}
+		f.check(t, 0, 0)
+	})
+
+	t.Run("unbound", func(t *testing.T) {
+		store, _, path, binding := unboundWorkspaceClaim(t)
+		missing := filepath.Join(t.TempDir(), "missing")
+		refuse(t, store, missing, contract.ErrorConflict)
+		if _, err := os.Lstat(missing); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unbound open touched missing root: %v", err)
+		}
+		refuse(t, store, path, contract.ErrorConflict)
+		if entries, err := os.ReadDir(path); err != nil || len(entries) != 0 {
+			t.Fatalf("unbound open touched empty root: %v, %v", entries, err)
+		}
+		// Even a matching marker left by an interrupted claim is insufficient.
+		marker := filepath.Join(path, workspaceRootMarker)
+		if err := os.WriteFile(marker, []byte(binding), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		refuse(t, store, path, contract.ErrorConflict)
+		assertWorkspaceBinding(t, store, "")
+		if entries, err := os.ReadDir(path); err != nil || len(entries) != 1 || entries[0].Name() != workspaceRootMarker {
+			t.Fatalf("unbound open changed marker-only root: %v, %v", entries, err)
+		}
+		if payload, err := os.ReadFile(marker); err != nil || string(payload) != binding {
+			t.Fatalf("unbound open changed marker bytes: %q, %v", payload, err)
+		}
+	})
+
+	t.Run("mismatch", func(t *testing.T) {
+		f := newWorkspaceFixture(t)
+		other := t.TempDir()
+		refuse(t, f.store, other, contract.ErrorConflict)
+		if entries, err := os.ReadDir(other); err != nil || len(entries) != 0 {
+			t.Fatalf("mismatched open touched other root: %v, %v", entries, err)
+		}
+		missing := filepath.Join(other, "missing")
+		refuse(t, f.store, missing, contract.ErrorInternal)
+		if _, err := os.Lstat(missing); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("bound open touched missing root: %v", err)
+		}
+		marker := filepath.Join(f.path, workspaceRootMarker)
+		wrong := []byte(f.root.binding)
+		wrong[0] = 'x'
+		if err := os.WriteFile(marker, wrong, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		refuse(t, f.store, f.path, contract.ErrorConflict)
+		assertWorkspaceBinding(t, f.store, f.root.binding)
+		if payload, err := os.ReadFile(marker); err != nil || string(payload) != string(wrong) {
+			t.Fatalf("mismatched open changed marker: %q, %v", payload, err)
+		}
+		f.check(t, 0, 0)
+	})
+}
+
 func TestWorkspaceRootBelongsToOneDatabase(t *testing.T) {
 	refuse := func(t *testing.T, store *Store, path string) {
 		t.Helper()
