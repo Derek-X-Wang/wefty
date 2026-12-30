@@ -92,8 +92,9 @@ const (
 // each other. Creation is a method on it, so a root can never be used with
 // another Store, such as one opened on a copy of the same database.
 type workspaceRoot struct {
-	store *Store
-	dir   *os.Root
+	store   *Store
+	dir     *os.Root
+	binding string
 }
 
 func (r *workspaceRoot) Close() error { return r.dir.Close() }
@@ -242,7 +243,7 @@ func (s *Store) openWorkspaceRoot(ctx context.Context, path string) (root *works
 			return nil, internalError(err, "close Workspace root marker")
 		}
 	}
-	return &workspaceRoot{store: s, dir: dir}, nil
+	return &workspaceRoot{store: s, dir: dir, binding: binding}, nil
 }
 
 func workspaceOwned(info os.FileInfo) bool {

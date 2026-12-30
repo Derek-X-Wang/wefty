@@ -92,6 +92,34 @@ func Open(dataDir, workspaceID string, format ObjectFormat) (*Store, error) {
 	return &Store{root: root, format: format}, nil
 }
 
+// OpenAt binds the store to workspaceID inside data, an already-opened L1
+// Workspace root. It never creates or adopts directories, and when
+// expectedIdentity is non-nil it verifies that the opened Workspace directory
+// matches that exact inode so callers holding a directory flock stay bound to
+// the locked identity.
+func OpenAt(data *os.Root, workspaceID string, format ObjectFormat, expectedIdentity os.FileInfo) (*Store, error) {
+	if data == nil || !workspaceIDPattern.MatchString(workspaceID) || (format != SHA1 && format != SHA256) {
+		return nil, ErrInvalid
+	}
+	workspaces, err := openDirectory(data, "workspaces", false)
+	if err != nil {
+		return nil, err
+	}
+	defer workspaces.Close()
+	root, err := openDirectory(workspaces, workspaceID, false)
+	if err != nil {
+		return nil, err
+	}
+	if expectedIdentity != nil {
+		held, err := root.Stat(".")
+		if err != nil || !os.SameFile(expectedIdentity, held) {
+			_ = root.Close()
+			return nil, fmt.Errorf("%w: Workspace directory identity changed", ErrIntegrity)
+		}
+	}
+	return &Store{root: root, format: format}, nil
+}
+
 // Create makes the directory of a new, unpublished Workspace in data, the open
 // private root that L1 has proved it owns, and binds a store to it. The
 // workspaces directory must already be durable. An existing Workspace directory

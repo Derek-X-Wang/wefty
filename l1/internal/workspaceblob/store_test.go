@@ -396,3 +396,46 @@ func TestRejectLinkedScope(t *testing.T) {
 	}
 	checkGet(t, a, ref, "private")
 }
+
+func TestOpenAtRequiresMatchingDirectoryIdentity(t *testing.T) {
+	dataDir := t.TempDir()
+	a, pathA := openTestStore(t, dataDir, workspaceA, SHA256)
+	_, pathB := openTestStore(t, dataDir, workspaceB, SHA256)
+	ref := reference(SHA256, "bound")
+	if err := a.Put(ref, strings.NewReader("bound")); err != nil {
+		t.Fatal(err)
+	}
+	infoA, err := os.Lstat(pathA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infoB, err := os.Lstat(pathB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.OpenRoot(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+
+	bound, err := OpenAt(data, workspaceA, SHA256, infoA)
+	if err != nil {
+		t.Fatalf("OpenAt matching identity: %v", err)
+	}
+	defer bound.Close()
+	checkGet(t, bound, ref, "bound")
+
+	if _, err := OpenAt(data, workspaceA, SHA256, infoB); !errors.Is(err, ErrIntegrity) {
+		t.Fatalf("OpenAt mismatched identity = %v, want %v", err, ErrIntegrity)
+	}
+	if _, err := OpenAt(nil, workspaceA, SHA256, infoA); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("OpenAt nil root = %v, want %v", err, ErrInvalid)
+	}
+	if _, err := OpenAt(data, "bad", SHA256, infoA); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("OpenAt invalid workspace = %v, want %v", err, ErrInvalid)
+	}
+	if _, err := OpenAt(data, workspaceA, "", infoA); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("OpenAt invalid format = %v, want %v", err, ErrInvalid)
+	}
+}
