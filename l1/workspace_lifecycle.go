@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"regexp"
@@ -591,14 +592,27 @@ func stageAndConfirmWorkspaceTree(store *Store, use *workspaceGuardUse, format w
 		}
 	}()
 
-	entries := make([]workspaceblob.TreeEntry, 0, len(files))
+	// A valid flat tree needs one root OID in addition to its distinct blob
+	// OIDs: ConfirmTree refuses an OID shared by a tree and a blob. Refuse a
+	// definite object count excess before staging anything, reserving that
+	// root slot. Retain each file's reference for Put's individual verification.
+	blobs := make([]workspaceblob.Blob, len(files))
 	refs := make(map[string]workspaceblob.ObjectRef, len(files))
-	for _, file := range files {
+	for i, file := range files {
 		blob := hashWorkspaceBlob(format, file.Body)
+		blobs[i] = blob
+		refs[blob.OID] = blob
+		if len(refs) >= limits.Objects {
+			return workspaceblob.Tree{}, internalError(fmt.Errorf("%w: confirmation object or raw byte limit exceeded", workspaceblob.ErrInvalid), "confirm Workspace tree")
+		}
+	}
+
+	entries := make([]workspaceblob.TreeEntry, 0, len(files))
+	for i, file := range files {
+		blob := blobs[i]
 		if err := blobStore.Put(blob, bytes.NewReader(file.Body)); err != nil {
 			return workspaceblob.Tree{}, internalError(err, "stage Workspace blob")
 		}
-		refs[blob.OID] = blob
 		entries = append(entries, workspaceblob.TreeEntry{
 			Name: file.Name,
 			Mode: file.Mode,
