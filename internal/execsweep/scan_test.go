@@ -1,7 +1,6 @@
 package execsweep
 
 import (
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,35 +10,43 @@ import (
 )
 
 func TestFirstInventoryDeadline(t *testing.T) {
-	tool := "find"
-	if runtime.GOOS == "darwin" {
-		tool = "lsof"
-	} else if runtime.GOOS != "linux" {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("process inventory requires Darwin or Linux")
 	}
-	actual, err := exec.LookPath(tool)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct{ name, setup, delay, want string }{
-		{"node", "exec_scan_deadline=3", "1.5", "complete"},
-		{"cli_default", "", "2.5", "skipped"},
+	for _, tc := range []struct{ name, setup, deadline, want string }{
+		{"node", "exec_scan_deadline=3", "3", "complete"},
+		{"cli_default", "", "1", "skipped"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			shim := t.TempDir()
-			if err := os.WriteFile(filepath.Join(shim, tool), []byte(fmt.Sprintf("#!/bin/sh\nsleep %s\nexec %q \"$@\"\n", tc.delay, actual)), 0700); err != nil {
-				t.Fatal(err)
-			}
-			command := exec.CommandContext(t.Context(), "/bin/bash", "-c", Script+"\n"+tc.setup+`
+			deadlineLog := filepath.Join(t.TempDir(), "deadline")
+			// Model an inventory that completes within three seconds but exceeds
+			// the CLI's one-second budget. Record the actual deadline passed by
+			// the sweep. TestBoundedInventoryLeavesNoProcesses exercises the
+			// real timer, scanner cancellation and cleanup.
+			command := exec.CommandContext(t.Context(), "/bin/bash", "-c", Script+`
+deadline_log=$2
+exec_storage_bounded_inventory() {
+  printf '%s\n' "${3-}" >> "$deadline_log" || return 2
+  case "${3-}" in
+    3) return 0 ;;
+    1) return 137 ;;
+    *) return 2 ;;
+  esac
+}
+unset exec_scan_deadline
+`+tc.setup+`
 sweep_exec_storage_processes "$1"
 printf '%s\n' "$exec_sweep_outcome"
-`, "scan-deadline", t.TempDir())
-			command.Env = append(os.Environ(), "PATH="+shim+":"+os.Getenv("PATH"))
+`, "scan-deadline", t.TempDir(), deadlineLog)
 			var stderr strings.Builder
 			command.Stderr = &stderr
 			out, err := command.Output()
 			if err != nil || strings.TrimSpace(string(out)) != tc.want {
 				t.Fatalf("outcome=%q want=%s: %v; %s", out, tc.want, err, &stderr)
+			}
+			deadline, err := os.ReadFile(deadlineLog)
+			if err != nil || string(deadline) != tc.deadline+"\n" {
+				t.Fatalf("first inventory deadline=%q, want %q: %v", deadline, tc.deadline+"\n", err)
 			}
 			wantWarning := ""
 			if tc.want == "skipped" {
