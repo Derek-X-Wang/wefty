@@ -458,10 +458,19 @@ type workspaceStagedFile struct {
 // non-nil, live Attempt authority is revalidated inside the commit transaction
 // via write.decisionReads() so any revocation committed before the publish
 // check refuses atomically before metadata or head updates.
+// A nonempty IdempotencyKey identifies one publication within this Workspace
+// and owner. The caller supplies it before the first call and keeps it and the
+// original expected head revision on retries. After a rollback with no receipt,
+// the original revision still gates a new publication. The caller must use a
+// new key for a changed intent; a rolled-back key has no durable binding yet.
+// An empty key retains the existing one-call publication behavior.
+// The key grants no authority; the caller still supplies the authorized owner
+// and writer and the resolved Attempt scope when required.
 type workspaceGuardedPublishRequest struct {
 	WorkspaceID          string
 	Owner                string
 	Writer               string
+	IdempotencyKey       string
 	ExpectedHeadRevision int64
 	Files                []workspaceStagedFile
 	AttemptScope         *AttemptCredentialScope
@@ -469,7 +478,9 @@ type workspaceGuardedPublishRequest struct {
 }
 
 // workspaceVersionReceipt is returned only when the version metadata and head
-// update committed durably in SQLite.
+// update committed durably in SQLite. SettledReadback describes the legacy
+// one-call settlement path. Keyed publications return the same durable result
+// on success, settlement and replay, with SettledReadback false.
 type workspaceVersionReceipt struct {
 	WorkspaceID     string                     `json:"workspace_id"`
 	VersionID       string                     `json:"version_id"`
@@ -488,6 +499,9 @@ func (request workspaceGuardedPublishRequest) validate() error {
 	}
 	if !validWorkspaceText(request.Owner) || !validWorkspaceText(request.Writer) {
 		return protocolError(contract.ErrorInvalidRequest, "Workspace owner and writer must contain between 1 and 255 bytes of UTF-8 without surrounding space")
+	}
+	if request.IdempotencyKey != "" && !validWorkspaceText(request.IdempotencyKey) {
+		return protocolError(contract.ErrorInvalidRequest, "Workspace publication key must contain between 1 and 255 bytes of UTF-8 without surrounding space")
 	}
 	if request.ExpectedHeadRevision < 1 {
 		return protocolError(contract.ErrorInvalidRequest, "Workspace expected head revision must be positive")
@@ -529,9 +543,15 @@ func (r *workspaceRoot) publishGuardedVersion(ctx context.Context, guard *worksp
 	defer func() {
 		_ = use.release()
 	}()
+	requestHash, err := request.publicationHash()
+	if err != nil {
+		return workspaceVersionReceipt{}, err
+	}
 
 	// Preflight read snapshot (bounded L1 read, no SQLite write lock).
 	var head workspaceHeadState
+	var original workspaceVersionReceipt
+	var replayed bool
 	if err := r.store.withReadSnapshot(ctx, nil, func(ctx context.Context, reads readModel) error {
 		storedBinding, _, err := reads.workspaceRootBinding(ctx)
 		if err != nil {
@@ -556,12 +576,22 @@ func (r *workspaceRoot) publishGuardedVersion(ctx context.Context, guard *worksp
 				return err
 			}
 		}
+		if request.IdempotencyKey != "" {
+			// Replay the original intent before comparing against the current head.
+			original, replayed, err = reads.workspacePublication(ctx, request, requestHash, head.ObjectFormat)
+			if err != nil || replayed {
+				return err
+			}
+		}
 		if head.Revision != request.ExpectedHeadRevision {
 			return protocolError(contract.ErrorConflict, "Workspace head revision moved before staging")
 		}
 		return nil
 	}); err != nil {
 		return workspaceVersionReceipt{}, snapshotReadError(err, "read Workspace head for publication")
+	}
+	if replayed {
+		return original, nil
 	}
 
 	// Stage objects and confirm tree durability under the pinned lifecycle
@@ -578,7 +608,7 @@ func (r *workspaceRoot) publishGuardedVersion(ctx context.Context, guard *worksp
 		return workspaceVersionReceipt{}, err
 	}
 
-	return r.commitGuardedVersion(ctx, use, request, head, tree)
+	return r.commitGuardedVersion(ctx, use, request, requestHash, head, tree)
 }
 
 func stageAndConfirmWorkspaceTree(store *Store, use *workspaceGuardUse, format workspaceblob.ObjectFormat, files []workspaceStagedFile, limits workspaceblob.ConfirmationLimits) (tree workspaceblob.Tree, err error) {
@@ -638,7 +668,7 @@ func stageAndConfirmWorkspaceTree(store *Store, use *workspaceGuardUse, format w
 // use pinned across commit and uncertain-commit readback, and distinguishes a
 // pre-commit refusal from a committed-but-lost-reply outcome via bounded
 // readback.
-func (r *workspaceRoot) commitGuardedVersion(ctx context.Context, use *workspaceGuardUse, request workspaceGuardedPublishRequest, expectedHead workspaceHeadState, tree workspaceblob.Tree) (workspaceVersionReceipt, error) {
+func (r *workspaceRoot) commitGuardedVersion(ctx context.Context, use *workspaceGuardUse, request workspaceGuardedPublishRequest, requestHash string, expectedHead workspaceHeadState, tree workspaceblob.Tree) (workspaceVersionReceipt, error) {
 	versionID := newID("workspace_version")
 	write, err := r.store.beginWriteTransaction(ctx, nil)
 	if err != nil {
@@ -675,12 +705,20 @@ func (r *workspaceRoot) commitGuardedVersion(ctx context.Context, use *workspace
 			return workspaceVersionReceipt{}, err
 		}
 	}
+	if request.IdempotencyKey != "" {
+		// A concurrent caller may have committed this key while we staged the
+		// tree. Resolve it under the write fence before testing the moving head.
+		original, found, err := reads.workspacePublication(write.ctx, request, requestHash, currentHead.ObjectFormat)
+		if err != nil || found {
+			return original, err
+		}
+	}
 	if currentHead.VersionID != expectedHead.VersionID || currentHead.Revision != request.ExpectedHeadRevision {
 		return workspaceVersionReceipt{}, protocolError(contract.ErrorConflict, "Workspace head moved before publication")
 	}
 
 	now := write.at.UnixNano()
-	newRevision := currentHead.Revision + 1
+	newRevision := request.ExpectedHeadRevision + 1
 	if _, err := write.tx.ExecContext(write.ctx, `INSERT INTO workspace_versions(
 		workspace_id, version_id, parent_version_id, tree_oid, tree_sha256, tree_bytes, writer, created_ns)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -700,6 +738,14 @@ func (r *workspaceRoot) commitGuardedVersion(ctx context.Context, use *workspace
 	}
 	if updated != 1 {
 		return workspaceVersionReceipt{}, protocolError(contract.ErrorConflict, "Workspace head changed during publication")
+	}
+	if request.IdempotencyKey != "" {
+		if _, err := write.tx.ExecContext(write.ctx, `INSERT INTO workspace_publish_receipts(
+			workspace_id, owner, idempotency_key, request_hash, version_id, head_revision, object_format)
+			VALUES(?, ?, ?, ?, ?, ?, ?)`, request.WorkspaceID, request.Owner, request.IdempotencyKey,
+			requestHash, versionID, newRevision, currentHead.ObjectFormat); err != nil {
+			return workspaceVersionReceipt{}, internalError(err, "store Workspace publication receipt")
+		}
 	}
 	if err := r.store.reconfigurationCheckpoint("workspace_publish_recorded"); err != nil {
 		return workspaceVersionReceipt{}, err
@@ -723,6 +769,9 @@ func (r *workspaceRoot) commitGuardedVersion(ctx context.Context, use *workspace
 	}
 
 	_ = write.rollback()
+	if request.IdempotencyKey != "" {
+		return r.settleWorkspacePublication(ctx, request, requestHash, currentHead, tree, commitErr)
+	}
 	// Commit may have succeeded before the reply or context failed. Read back
 	// this exact unique versionID through the bounded read pool.
 	var committed workspaceVersionRecord

@@ -11,6 +11,7 @@ import (
 
 	"github.com/Derek-X-Wang/wefty/contract"
 	"github.com/Derek-X-Wang/wefty/fabric"
+	"github.com/Derek-X-Wang/wefty/l1/internal/workspaceblob"
 )
 
 // readModel is the internal vocabulary shared by projections and decisions.
@@ -32,6 +33,7 @@ type readModel interface {
 	workspaceCreation(context.Context, workspaceCreateRequest, string) (workspaceCreation, bool, error)
 	workspaceHeadState(context.Context, string) (workspaceHeadState, bool, error)
 	workspaceVersionRecord(context.Context, string, string) (workspaceVersionRecord, bool, error)
+	workspacePublication(context.Context, workspaceGuardedPublishRequest, string, workspaceblob.ObjectFormat) (workspaceVersionReceipt, bool, error)
 	computerBackupsPage(context.Context, string, string, string, int) (BackupList, error)
 	computerViewComputerBackupOperationForKey(ctx context.Context, computerID, idempotencyKey string) (ComputerBackupOperationOutcome, error)
 	computerViewComputerBackupOperation(ctx context.Context, computerID, backupID string) (ComputerBackupOperationOutcome, error)

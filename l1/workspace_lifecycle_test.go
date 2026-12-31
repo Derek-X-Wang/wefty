@@ -1081,22 +1081,81 @@ func TestWorkspaceGuardedPublishDistinguishesLostReplyFromPreCommitFailure(t *te
 		}
 		defer guard.Close()
 
-		receipt, err := f.root.publishGuardedVersion(t.Context(), guard, workspaceGuardedPublishRequest{
+		request := workspaceGuardedPublishRequest{
 			WorkspaceID:          created.WorkspaceID,
 			Owner:                created.Owner,
 			Writer:               created.Owner,
 			ExpectedHeadRevision: 1,
 			Files:                []workspaceStagedFile{{Name: "d.txt", Mode: workspaceblob.File, Body: []byte("delta")}},
 			Limits:               workspacePublishLimits(),
-		})
+		}
+		receipt, err := f.root.publishGuardedVersion(t.Context(), guard, request)
 		assertWorkspaceErrorReason(t, err, contract.ErrorUnavailable, "workspace_publish_outcome_unknown")
 		if !errors.Is(err, lostReply) || receipt != (workspaceVersionReceipt{}) {
 			t.Fatalf("unreadable committed outcome = %+v, %v", receipt, err)
 		}
 		release()
-		var headRevision int64
-		if err := f.store.db.QueryRowContext(t.Context(), `SELECT revision FROM workspace_refs WHERE workspace_id=? AND name='head'`, created.WorkspaceID).Scan(&headRevision); err != nil || headRevision != 2 {
-			t.Fatalf("head revision after releasing read pool = %d, %v; want 2", headRevision, err)
+		readHead := func(wantRevision int64, wantVersions int) workspaceHeadState {
+			t.Helper()
+			var head workspaceHeadState
+			var versions int
+			err := f.store.db.QueryRowContext(t.Context(), `SELECT r.version_id, r.revision, v.tree_oid, v.tree_sha256, v.tree_bytes,
+				(SELECT COUNT(*) FROM workspace_versions WHERE workspace_id=r.workspace_id)
+				FROM workspace_refs r JOIN workspace_versions v ON v.workspace_id=r.workspace_id AND v.version_id=r.version_id
+				WHERE r.workspace_id=? AND r.name='head'`, created.WorkspaceID).
+				Scan(&head.VersionID, &head.Revision, &head.Tree.OID, &head.Tree.SHA256, &head.Tree.Size, &versions)
+			if err != nil || head.Revision != wantRevision || versions != wantVersions {
+				t.Fatalf("head = %+v, versions = %d, err = %v; want revision %d and %d versions", head, versions, err, wantRevision, wantVersions)
+			}
+			return head
+		}
+		v2 := readHead(2, 2)
+		if v2.VersionID == "" || v2.VersionID == created.VersionID {
+			t.Fatalf("head does not name a new version: %+v", v2)
+		}
+
+		// Characterize a later retry after the caller received no version ID.
+		// Disable the injected lost reply and acquire a fresh lifecycle guard.
+		if err := guard.Close(); err != nil {
+			t.Fatal(err)
+		}
+		retryGuard, err := f.root.acquireWorkspaceLifecycleGuard(created.WorkspaceID, workspaceLockShared)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer retryGuard.Close()
+		staged := 0
+		f.store.reconfigurationHook = func(point string) error {
+			if point == "workspace_publish_staging" {
+				staged++
+			}
+			return nil
+		}
+		receipt, err = f.root.publishGuardedVersion(t.Context(), retryGuard, request)
+		assertWorkspaceErrorReason(t, err, contract.ErrorConflict, "")
+		if receipt != (workspaceVersionReceipt{}) || staged != 0 || readHead(2, 2) != v2 {
+			t.Fatalf("stale retry returned a receipt, reached staging or changed head: %+v, staged=%d", receipt, staged)
+		}
+
+		// Refresh only the expected revision. Identical input currently creates
+		// another version with the same tree, rather than replaying V2.
+		request.ExpectedHeadRevision = v2.Revision
+		receipt, err = f.root.publishGuardedVersion(t.Context(), retryGuard, request)
+		if err != nil || staged != 1 || receipt.VersionID == "" || receipt.VersionID == v2.VersionID ||
+			receipt.ParentVersionID != v2.VersionID || receipt.Tree != v2.Tree || receipt.HeadRevision != 3 || receipt.SettledReadback {
+			t.Fatalf("refreshed retry = %+v, %v, staged=%d; want a distinct V3 of V2 with the same tree", receipt, err, staged)
+		}
+		v3 := readHead(3, 3)
+		if v3.VersionID != receipt.VersionID || v3.Tree != v2.Tree {
+			t.Fatalf("refreshed head = %+v; want the new receipt's version and V2's tree", v3)
+		}
+		original, replayed, err := f.root.createEmpty(t.Context(), workspaceRequest())
+		if err != nil || !replayed || original != created {
+			t.Fatalf("empty-create replay = %+v, %t, %v; want original V1 creation", original, replayed, err)
+		}
+		var createReceipts int
+		if err := f.store.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM workspace_create_receipts`).Scan(&createReceipts); err != nil || createReceipts != 1 {
+			t.Fatalf("empty-create receipt count = %d, %v; want 1", createReceipts, err)
 		}
 	})
 }
