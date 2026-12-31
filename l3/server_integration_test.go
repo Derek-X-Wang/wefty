@@ -1023,6 +1023,106 @@ func TestRunLogsProxyL1OpaqueCursor(t *testing.T) {
 	}
 }
 
+func TestRunLogsProxyLargePages(t *testing.T) {
+	h := newIntegrationHarness(t)
+	accepted := h.submit(inlineRunRequest("#!/bin/sh\nexit 17\n"), "large-run-logs")
+	reconciler, err := NewReconciler(h.l3Store, h.l1Client, ReconcilerConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reconciler.ReconcileOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	agent := h.agent()
+	status, _, body := h.do(agent, http.MethodPost, "/v1/agent/jobs/claim", l1.ClaimRequest{NodeID: "node-1", BootSessionID: "boot-1", Class: contract.JobClassOneShot}, nil)
+	if status != http.StatusOK {
+		t.Fatalf("claim status = %d", status)
+	}
+	var claim l1.Claim
+	if err := json.Unmarshal(body, &claim); err != nil {
+		t.Fatal(err)
+	}
+	attemptPath := fmt.Sprintf("/v1/agent/jobs/%s/attempts/%s", claim.Job.JobID, claim.Lease.AttemptID)
+	// The first three individually fit the old 2 MiB wire limit, but
+	// together exceed it after base64 encoding. A maximum-size event
+	// cannot fit even with limit=1, and must still be read whole.
+	var events []contract.LogEvent
+	for i, size := range []int{600 << 10, 600 << 10, 600 << 10, l1.MaxLogEventBytes, 17} {
+		events = append(events, contract.LogEvent{
+			AttemptID: claim.Lease.AttemptID, Stream: contract.LogStdout, Sequence: uint64(i),
+			Timestamp: time.Now().UTC(), Bytes: bytes.Repeat([]byte{byte('a' + i)}, size),
+		})
+	}
+	status, _, body = h.do(agent, http.MethodPost, attemptPath+"/logs", l1.AppendLogsRequest{
+		FencingToken: claim.Lease.FencingToken, Events: events,
+	}, nil)
+	if status != http.StatusOK {
+		t.Fatalf("append logs status = %d", status)
+	}
+	exit := 17
+	status, _, body = h.do(agent, http.MethodPost, attemptPath+"/complete", l1.CompletionRequest{
+		FencingToken: claim.Lease.FencingToken, IdempotencyKey: "large-run-complete", Result: l1.ProcessResult{ExitCode: &exit},
+	}, nil)
+	if status != http.StatusOK {
+		t.Fatalf("complete status = %d", status)
+	}
+	if err := reconciler.ReconcileOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body = h.do(h.caller, http.MethodGet, "/v1/runs/"+accepted.RunID, nil, nil)
+	var run contract.RunRecord
+	if err := json.Unmarshal(body, &run); status != http.StatusOK || err != nil || run.Status != contract.RunFailed {
+		t.Fatalf("run status = %d/%s, decode error = %v", status, run.Status, err)
+	}
+
+	for _, limit := range []string{"", "200", "1"} {
+		t.Run("limit="+limit, func(t *testing.T) {
+			cursor := ""
+			seen := 0
+			for poll := 0; poll <= len(events); poll++ {
+				query := url.Values{}
+				if limit != "" {
+					query.Set("limit", limit)
+				}
+				if cursor != "" {
+					query.Set("cursor", cursor)
+				}
+				status, _, body := h.do(h.caller, http.MethodGet, "/v1/runs/"+accepted.RunID+"/logs?"+query.Encode(), nil, nil)
+				if status != http.StatusOK {
+					t.Fatalf("poll %d status = %d", poll, status)
+				}
+				var page l1.LogPage
+				if err := json.Unmarshal(body, &page); err != nil {
+					t.Fatal(err)
+				}
+				if page.Truncation != nil {
+					t.Fatal("pagination reported retention loss")
+				}
+				if len(page.Events) == 0 {
+					if seen != len(events) || page.NextCursor != cursor {
+						t.Fatalf("empty poll after %d/%d events; cursor stable = %t", seen, len(events), page.NextCursor == cursor)
+					}
+					return
+				}
+				if page.NextCursor == "" || page.NextCursor == cursor || (limit == "1" && len(page.Events) != 1) {
+					t.Fatalf("poll %d failed to advance or respect limit: events=%d", poll, len(page.Events))
+				}
+				if len(body) > 2<<20 && (len(page.Events) != 1 || len(page.Events[0].Bytes) != l1.MaxLogEventBytes) {
+					t.Fatalf("poll %d exceeded ordinary wire budget: bytes=%d events=%d", poll, len(body), len(page.Events))
+				}
+				for _, event := range page.Events {
+					if seen >= len(events) || event.Sequence != events[seen].Sequence || event.AttemptID != events[seen].AttemptID || event.Stream != events[seen].Stream || !bytes.Equal(event.Bytes, events[seen].Bytes) {
+						t.Fatalf("unexpected event at position %d: sequence=%d bytes=%d", seen, event.Sequence, len(event.Bytes))
+					}
+					seen++
+				}
+				cursor = page.NextCursor
+			}
+			t.Fatal("log walk did not end")
+		})
+	}
+}
+
 func TestRerunWithoutStableNodePinFailsExplicitly(t *testing.T) {
 	h := newIntegrationHarness(t)
 	source := h.submit(inlineRunRequest("#!/bin/sh\necho unpinned\n"), "rerun-unpinned-source")

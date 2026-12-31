@@ -277,12 +277,19 @@ func (c *L1Client) do(ctx context.Context, method, path string, body any, target
 		method, path = response.Request.Method, response.Request.URL.RequestURI()
 	}
 	evidence := l1ErrorEvidence(nil, response.Header.Get("X-Request-Id"))
-	responseBody, err := io.ReadAll(io.LimitReader(response.Body, (2<<20)+1))
+	responseLimit := 2 << 20
+	// An L1 log page normally fits the ordinary budget, but one valid
+	// event may need up to 4 MiB raw plus base64 and envelope overhead.
+	// Only successful log responses need the larger, bounded allowance.
+	if _, logs := target.(*l1.LogPage); logs && !redirected && response.StatusCode == http.StatusOK {
+		responseLimit = l1.MaxLogPageResponseBytes
+	}
+	responseBody, err := io.ReadAll(io.LimitReader(response.Body, int64(responseLimit)+1))
 	if err != nil {
 		return &l1ResponseError{transportFailure: true, requestMethod: request.Method, requestPath: request.URL.RequestURI(), status: response.StatusCode, method: method, path: path, protocol: &Error{Code: contract.ErrorInternal, Message: "read L1 response", Retryable: true, Cause: err}}
 	}
 	// Read one extra byte so a truncated JSON prefix cannot establish absence.
-	if len(responseBody) > 2<<20 {
+	if len(responseBody) > responseLimit {
 		return &l1ResponseError{requestMethod: request.Method, requestPath: request.URL.RequestURI(), status: response.StatusCode, method: method, path: path, redirected: redirected, evidence: evidence, protocol: &Error{
 			Code: contract.ErrorInternal, Message: "L1 response exceeds size limit",
 			Retryable: response.StatusCode >= 500 || response.StatusCode == http.StatusTooManyRequests,
