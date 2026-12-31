@@ -38,8 +38,10 @@ import (
 //   - the Workspace lock, removal, and a cleaner for unpublished directories
 //     that obeys the ownership rules on workspaceblob.Store.ConfirmTree.
 
-// workspaceSchema is the metadata that creation needs. A receipt keeps its own
-// copy of the result, so a replay does not depend on rows that later change.
+// workspaceSchema is the unregistered Workspace metadata. A creation receipt
+// keeps its own copy of the result, so a replay does not depend on rows that
+// later change. A publication receipt references an immutable version and
+// retains the revision and format that publication committed.
 const workspaceSchema = `
 CREATE TABLE workspace_root_binding (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -81,6 +83,17 @@ CREATE TABLE workspace_create_receipts (
   result_json BLOB NOT NULL,
   created_ns INTEGER NOT NULL,
   PRIMARY KEY(owner, idempotency_key)
+);
+CREATE TABLE workspace_publish_receipts (
+  workspace_id TEXT NOT NULL,
+  owner TEXT NOT NULL CHECK(owner<>''),
+  idempotency_key TEXT NOT NULL CHECK(idempotency_key<>''),
+  request_hash TEXT NOT NULL CHECK(request_hash<>''),
+  version_id TEXT NOT NULL UNIQUE,
+  head_revision INTEGER NOT NULL CHECK(head_revision>1),
+  object_format TEXT NOT NULL CHECK(object_format IN ('sha1', 'sha256')),
+  PRIMARY KEY(workspace_id, owner, idempotency_key),
+  FOREIGN KEY(workspace_id, version_id) REFERENCES workspace_versions(workspace_id, version_id)
 );`
 
 const (
@@ -166,6 +179,19 @@ func (s *Store) openWorkspaceRootWithClaim(ctx context.Context, path string, all
 			OR EXISTS(SELECT 1 FROM workspace_versions) OR EXISTS(SELECT 1 FROM workspace_refs)
 			OR EXISTS(SELECT 1 FROM workspace_create_receipts)`).Scan(&populated); err != nil {
 			return nil, internalError(err, "inspect unbound Workspace metadata")
+		}
+		// An older fixture schema may have no publication receipt table. If it
+		// exists, even orphaned receipt metadata must prevent claiming a root.
+		if !populated {
+			var hasReceipts bool
+			if err := write.tx.QueryRowContext(write.ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name COLLATE NOCASE='workspace_publish_receipts')`).Scan(&hasReceipts); err != nil {
+				return nil, internalError(err, "inspect Workspace publication receipt schema")
+			}
+			if hasReceipts {
+				if err := write.tx.QueryRowContext(write.ctx, `SELECT EXISTS(SELECT 1 FROM workspace_publish_receipts)`).Scan(&populated); err != nil {
+					return nil, internalError(err, "inspect unbound Workspace publication receipts")
+				}
+			}
 		}
 		if populated {
 			return nil, protocolError(contract.ErrorConflict, "unbound database already records Workspaces")
