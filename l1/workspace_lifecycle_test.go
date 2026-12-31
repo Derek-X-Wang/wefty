@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -574,6 +576,153 @@ func TestWorkspaceGuardedPublishAllowsCompetingWriterDuringStagedCopy(t *testing
 	blob := hashWorkspaceBlob(workspaceblob.SHA256, []byte("staged while db is writable"))
 	if err := reader.Get(blob, &body); err != nil || body.String() != "staged while db is writable" {
 		t.Fatalf("published blob = %q, %v", body.String(), err)
+	}
+}
+
+func TestWorkspaceGuardedPublishObjectLimitRejectsBeforeWriting(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	created, _, err := f.root.createEmpty(t.Context(), workspaceRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard, err := f.root.acquireWorkspaceLifecycleGuard(created.WorkspaceID, workspaceLockShared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+
+	objects, err := os.OpenRoot(filepath.Join(f.path, "workspaces", created.WorkspaceID, "objects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer objects.Close()
+	inventory := func() map[string][]byte {
+		t.Helper()
+		files := make(map[string][]byte)
+		if err := fs.WalkDir(objects.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
+			if err != nil || entry.IsDir() {
+				return err
+			}
+			if !entry.Type().IsRegular() || len(name) != 65 || name[2] != '/' {
+				return fmt.Errorf("unexpected loose object entry %q", name)
+			}
+			oid := name[:2] + name[3:]
+			if _, err := hex.DecodeString(oid); err != nil {
+				return err
+			}
+			body, err := objects.ReadFile(name)
+			if err != nil {
+				return err
+			}
+			files[oid] = body
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return files
+	}
+	before := inventory()
+	if len(before) != 1 || before[created.Tree.OID] == nil {
+		t.Fatalf("initial empty Workspace object count = %d, want only the committed root", len(before))
+	}
+
+	files := []workspaceStagedFile{
+		{Name: "a.txt", Mode: workspaceblob.File, Body: []byte("a")},
+		{Name: "b.txt", Mode: workspaceblob.File, Body: []byte("b")},
+	}
+	limits := workspacePublishLimits()
+	// Two distinct blob OIDs plus the new root tree need three objects. Shared
+	// OIDs would count only once; the two file entries fit the entry limit.
+	limits.Objects = 2
+	request := workspaceGuardedPublishRequest{
+		WorkspaceID:          created.WorkspaceID,
+		Owner:                created.Owner,
+		Writer:               created.Owner,
+		ExpectedHeadRevision: created.HeadRevision,
+		Files:                files,
+		Limits:               limits,
+	}
+	invalid := request
+	invalid.Limits.Objects = 0
+	if receipt, err := f.root.publishGuardedVersion(t.Context(), guard, invalid); errorCode(err) != contract.ErrorInvalidRequest || receipt != (workspaceVersionReceipt{}) {
+		t.Fatalf("zero object limit publish = %+v, %v; want invalid request and no receipt", receipt, err)
+	}
+	receipt, err := f.root.publishGuardedVersion(t.Context(), guard, request)
+	if !errors.Is(err, workspaceblob.ErrInvalid) || !strings.Contains(scrubbedCause(err), "confirmation object or raw byte limit exceeded") || receipt != (workspaceVersionReceipt{}) {
+		t.Fatalf("over-limit publish = %+v, %s; want confirmation limit refusal and no receipt", receipt, scrubbedCause(err))
+	}
+	if apiErr := apiErrorFromDecision(err); apiErr.Code != contract.ErrorInternal || apiErr.Message != "internal server error" {
+		t.Fatalf("over-limit API error = %+v; want sanitized internal error", apiErr)
+	}
+	f.check(t, 1, 1)
+	var headVersion string
+	var headRevision int64
+	if err := f.store.db.QueryRowContext(t.Context(), `SELECT version_id, revision FROM workspace_refs WHERE workspace_id=? AND name='head'`, created.WorkspaceID).Scan(&headVersion, &headRevision); err != nil {
+		t.Fatal(err)
+	}
+	if headVersion != created.VersionID || headRevision != created.HeadRevision {
+		t.Fatalf("head changed on refusal: (%q, %d)", headVersion, headRevision)
+	}
+
+	after := inventory()
+	if len(after) != len(before) || !bytes.Equal(after[created.Tree.OID], before[created.Tree.OID]) {
+		t.Fatalf("object inventory changed from %d to %d; want no new loose objects and unchanged original root", len(before), len(after))
+	}
+	t.Logf("object count %d -> %d after refusal; original root unchanged", len(before), len(after))
+}
+
+func TestWorkspaceGuardedPublishObjectLimitSharedBoundary(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	created, _, err := f.root.createEmpty(t.Context(), workspaceRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard, err := f.root.acquireWorkspaceLifecycleGuard(created.WorkspaceID, workspaceLockShared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+
+	body := []byte("a")
+	files := []workspaceStagedFile{
+		{Name: "a.txt", Mode: workspaceblob.File, Body: body},
+		{Name: "b.txt", Mode: workspaceblob.File, Body: body},
+		{Name: "c.txt", Mode: workspaceblob.Executable, Body: body},
+	}
+	limits := workspacePublishLimits()
+	limits.Objects = 2 // Three entries share one blob OID, plus the root OID.
+	receipt, err := f.root.publishGuardedVersion(t.Context(), guard, workspaceGuardedPublishRequest{
+		WorkspaceID:          created.WorkspaceID,
+		Owner:                created.Owner,
+		Writer:               created.Owner,
+		ExpectedHeadRevision: created.HeadRevision,
+		Files:                files,
+		Limits:               limits,
+	})
+	if err != nil || receipt.VersionID == "" || receipt.ParentVersionID != created.VersionID || receipt.HeadRevision != created.HeadRevision+1 {
+		t.Fatalf("shared-content boundary publish = %+v, %v", receipt, err)
+	}
+	reader, err := workspaceblob.Open(f.path, created.WorkspaceID, created.ObjectFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	entries, err := reader.GetTree(receipt.Tree)
+	if err != nil || len(entries) != len(files) {
+		t.Fatalf("published tree = %v, %v", entries, err)
+	}
+	blob := hashWorkspaceBlob(created.ObjectFormat, body)
+	if receipt.Tree.OID == blob.OID {
+		t.Fatal("published root shares the blob OID")
+	}
+	for i, file := range files {
+		if entries[i] != (workspaceblob.TreeEntry{Name: file.Name, Mode: file.Mode, OID: blob.OID}) {
+			t.Fatalf("published entry %d = %+v", i, entries[i])
+		}
+	}
+	var readback bytes.Buffer
+	if err := reader.Get(blob, &readback); err != nil || !bytes.Equal(readback.Bytes(), body) {
+		t.Fatalf("shared blob = %q, %v", readback.Bytes(), err)
 	}
 }
 
