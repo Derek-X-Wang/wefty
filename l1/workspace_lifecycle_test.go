@@ -148,6 +148,123 @@ func assertWorkspaceErrorReason(t *testing.T, err error, wantCode contract.Error
 	}
 }
 
+func TestOpenExistingWorkspaceRootGuardedExactVersionRead(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	req := workspaceRequest()
+	created, _, err := f.root.createEmpty(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedGuard, err := f.root.acquireWorkspaceLifecycleGuard(created.WorkspaceID, workspaceLockShared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seedGuard.Close()
+	const payload = "selected synthetic version"
+	seed := workspaceGuardedPublishRequest{
+		WorkspaceID:          created.WorkspaceID,
+		Owner:                req.Owner,
+		Writer:               req.Owner,
+		ExpectedHeadRevision: 1,
+		Files:                []workspaceStagedFile{{Name: "selected.txt", Mode: workspaceblob.File, Body: []byte(payload)}},
+		Limits:               workspacePublishLimits(),
+	}
+	selected, err := f.root.publishGuardedVersion(t.Context(), seedGuard, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed.ExpectedHeadRevision = selected.HeadRevision
+	seed.Files = []workspaceStagedFile{{Name: "newer.txt", Mode: workspaceblob.File, Body: []byte("newer synthetic head")}}
+	newer, err := f.root.publishGuardedVersion(t.Context(), seedGuard, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seedGuard.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := f.store.openExistingWorkspaceRoot(t.Context(), f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	guard, err := root.acquireWorkspaceLifecycleGuard(selected.WorkspaceID, workspaceLockShared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+	use, err := guard.beginUse(root, selected.WorkspaceID, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer use.release()
+
+	var version workspaceVersionRecord
+	if err := root.store.withReadSnapshot(t.Context(), nil, func(ctx context.Context, reads readModel) error {
+		binding, _, err := reads.workspaceRootBinding(ctx)
+		if err != nil {
+			return err
+		}
+		if binding != root.binding {
+			return fmt.Errorf("binding changed during read")
+		}
+		head, found, err := reads.workspaceHeadState(ctx, selected.WorkspaceID)
+		if err != nil || !found || head.VersionID != newer.VersionID || head.Tree != newer.Tree {
+			return fmt.Errorf("newer head = %+v, found=%t, err=%v", head, found, err)
+		}
+		version, found, err = reads.workspaceVersionRecord(ctx, selected.WorkspaceID, selected.VersionID)
+		if err != nil || !found {
+			return fmt.Errorf("selected version found=%t, err=%v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if version.WorkspaceID != selected.WorkspaceID || version.VersionID != selected.VersionID || version.Tree != selected.Tree {
+		t.Fatalf("selected version = %+v; want %+v", version, selected)
+	}
+	reader, err := use.openBlobStore(selected.ObjectFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	entries, err := reader.GetTree(version.Tree)
+	blob := hashWorkspaceBlob(selected.ObjectFormat, []byte(payload))
+	if err != nil || len(entries) != 1 || entries[0] != (workspaceblob.TreeEntry{Name: "selected.txt", Mode: workspaceblob.File, OID: blob.OID}) {
+		t.Fatalf("selected root tree = %v, %v", entries, err)
+	}
+
+	exclusiveRan := false
+	probe := func(*workspaceLifecycleGuard) error {
+		exclusiveRan = true
+		return nil
+	}
+	err = f.root.withExclusiveWorkspaceGuard(selected.WorkspaceID, probe)
+	assertWorkspaceErrorReason(t, err, contract.ErrorUnavailable, "workspace_lifecycle_lock_busy")
+	if exclusiveRan {
+		t.Fatal("exclusive probe ran during guarded read")
+	}
+	var body bytes.Buffer
+	if err := reader.Get(blob, &body); err != nil || body.String() != payload {
+		t.Fatalf("selected blob = %q, %v", body.String(), err)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := guard.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := use.release(); err != nil {
+		t.Fatal(err)
+	}
+	// The verified bytes are still only an in-memory result. The cooperating
+	// exclusive probe can proceed before any fake delivery of that result.
+	if err := f.root.withExclusiveWorkspaceGuard(selected.WorkspaceID, probe); err != nil || !exclusiveRan {
+		t.Fatalf("exclusive probe after read = %v, ran=%t", err, exclusiveRan)
+	}
+	assertWorkspaceBinding(t, f.store, f.root.binding)
+}
+
 // TestWorkspaceLifecycleGuardCrossProcessSharingAndExclusion proves that
 // genuinely separate owned processes share LOCK_SH, contend with LOCK_EX on the
 // same Workspace directory identity, leave cleanup untouched when exclusive

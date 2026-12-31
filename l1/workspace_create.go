@@ -118,7 +118,18 @@ var syncWorkspaceRootParent = durable.SyncDir
 // a copied or moved root, a sibling database and a second root all fail to match
 // and are refused; nothing found is replaced or removed. Restoring older
 // contents at the same database path is not detectable here.
-func (s *Store) openWorkspaceRoot(ctx context.Context, path string) (root *workspaceRoot, err error) {
+func (s *Store) openWorkspaceRoot(ctx context.Context, path string) (*workspaceRoot, error) {
+	return s.openWorkspaceRootWithClaim(ctx, path, true)
+}
+
+// openExistingWorkspaceRoot verifies an already recorded binding and opens its
+// private root without claiming or creating anything. It requires the same
+// trusted, stable root path as openWorkspaceRoot. No product caller uses it.
+func (s *Store) openExistingWorkspaceRoot(ctx context.Context, path string) (*workspaceRoot, error) {
+	return s.openWorkspaceRootWithClaim(ctx, path, false)
+}
+
+func (s *Store) openWorkspaceRootWithClaim(ctx context.Context, path string, allowClaim bool) (root *workspaceRoot, err error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return nil, protocolError(contract.ErrorInvalidRequest, "Workspace root must be a clean absolute path")
 	}
@@ -133,6 +144,9 @@ func (s *Store) openWorkspaceRoot(ctx context.Context, path string) (root *works
 	}
 	var write *writeTransaction
 	if stored == "" {
+		if !allowClaim {
+			return nil, protocolError(contract.ErrorConflict, "database has no Workspace root binding")
+		}
 		// Serialize the first claim across all connections to this database,
 		// including callers choosing different roots. The earlier snapshot is
 		// only an admission check. Acquire the database before the root lock.
