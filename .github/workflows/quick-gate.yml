@@ -1,0 +1,174 @@
+name: quick-gate
+
+# The per-PR gate, aggregated by quick-pass. A green quick-pass is NOT the full
+# suite. Only contract-gate (all-tests-pass) runs macOS tests, the
+# service_acceptance legs other than ./serviceacceptance, and the image builds.
+# No path filters, so no change can slip past it. Secretless: read-only, and it
+# publishes and uploads nothing. Target: 15 minutes or less.
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quick-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: quick / checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)"
+      - name: Enforce Fabric import boundary
+        run: bash scripts/check-fabric-boundary.sh
+      - name: Vet
+        run: |
+          go vet ./...
+          GOOS=linux go vet -tags=service_acceptance_realtiming ./...
+          GOOS=darwin go vet -tags=service_acceptance_realtiming ./...
+      # Compile the tagged tests this gate does not run, and every macOS test
+      # binary. -exec=true runs `true` in place of each binary: no test runs.
+      - name: Compile Linux and macOS acceptance tests
+        run: |
+          GOOS=linux go test -exec=true -vet=off -tags=sqlite_integration,service_acceptance ./...
+          GOOS=darwin go test -exec=true -vet=off -tags=sqlite_integration,service_acceptance ./...
+      - name: Validate acceptance image workflow and artifact contract
+        run: |
+          go tool actionlint
+          bash scripts/test-acceptance-image.sh
+          bash scripts/test-download-crane-modules.sh
+      - name: Exercise privileged OCI install and configure path
+        run: bash scripts/test-install-oci-privileged.sh
+
+  # Every package once: cmd and l1 are the two longest, and rest is the package
+  # list minus those two, so a new package lands in rest. No test-name filter.
+  # sqlite_integration only adds tests.
+  test:
+    name: quick / test / ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [cmd, l1, rest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Run tests
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          case "$SHARD" in
+            cmd) packages=./cmd/wefty ;;
+            l1) packages=./l1 ;;
+            rest)
+              packages=$(go list -tags=sqlite_integration ./... |
+                grep -vxF -e github.com/Derek-X-Wang/wefty/cmd/wefty -e github.com/Derek-X-Wang/wefty/l1) ;;
+            *) echo "unknown shard: $SHARD" >&2; exit 1 ;;
+          esac
+          # shellcheck disable=SC2086 # one import path per word
+          go test -timeout=20m -tags=sqlite_integration $packages
+
+  service-acceptance:
+    name: quick / service-acceptance
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Run the serviceacceptance package
+        run: go test -p 1 -timeout=15m -tags=service_acceptance ./serviceacceptance
+
+  debian-systemd-252:
+    name: quick / debian-systemd-252
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container: debian:12
+    steps:
+      - name: Install lane prerequisites
+        run: apt-get update && apt-get install --yes ca-certificates git systemd
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Verify the Debian 12 helper unit with systemd 252
+        env:
+          WEFTY_REQUIRE_SYSTEMD_252: "1"
+        run: go test ./runner/linuxunit -run '^TestSystemd252LaneValidatesLegacyHelperPolicy$' -count=1
+
+  dogfood-and-gates:
+    name: quick / dogfood-and-gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: workflows/dogfood/package-lock.json
+      - name: Dogfood install, lint, typecheck, test and build
+        working-directory: workflows/dogfood
+        run: |
+          npm ci
+          npm run lint
+          npm run typecheck
+          npm test
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install --yes shellcheck
+      - name: Exercise the TypeScript scaffold and branch gates
+        env:
+          WEFTY_TS_SCAFFOLD_EXERCISE: "1"
+          WEFTY_REQUIRE_NODE: "1"
+          WEFTY_BRANCH_GATES_EXERCISE: "1"
+          WEFTY_REQUIRE_SHELLCHECK: "1"
+        run: |
+          go test ./agent/ ./cmd/wefty/ -run 'TypeScript' -count=1
+          go test ./workflows/branch-gates/ -count=1
+
+  # always() plus exact "success": a failed, cancelled or skipped lane fails
+  # the gate.
+  quick-pass:
+    name: quick-pass
+    needs: [checks, test, service-acceptance, debian-systemd-252, dogfood-and-gates]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce quick lane results
+        env:
+          CHECKS_RESULT: ${{ needs.checks.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          SERVICE_RESULT: ${{ needs['service-acceptance'].result }}
+          DEBIAN_RESULT: ${{ needs['debian-systemd-252'].result }}
+          DOGFOOD_RESULT: ${{ needs['dogfood-and-gates'].result }}
+        run: |
+          set -eu
+          printf '%s\n' "checks=$CHECKS_RESULT" "test=$TEST_RESULT" "service-acceptance=$SERVICE_RESULT" \
+            "debian-systemd-252=$DEBIAN_RESULT" "dogfood-and-gates=$DOGFOOD_RESULT"
+          test "$CHECKS_RESULT" = success
+          test "$TEST_RESULT" = success
+          test "$SERVICE_RESULT" = success
+          test "$DEBIAN_RESULT" = success
+          test "$DOGFOOD_RESULT" = success
