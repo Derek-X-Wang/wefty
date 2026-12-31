@@ -96,6 +96,7 @@ type readModel interface {
 	adminPolicyRevision(context.Context) (int64, error)
 	currentAdmin(context.Context, fabric.Identity) error
 	adminAuditPage(context.Context, int64, int) (AdminPolicyAuditList, error)
+	workspaceHistory(context.Context, string, int) (workspaceHistory, error)
 }
 
 // databaseReads is private SQL plumbing; callers see only readModel.
