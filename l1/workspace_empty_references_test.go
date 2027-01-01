@@ -19,8 +19,9 @@ func TestWorkspaceVerifiedEmptyReferencesLegacySchema(t *testing.T) {
 	defer store.Close()
 	// Install the actual pre-marker schema directly in a synthetic Store.
 	const marker = "  verified_empty_root_binding TEXT CHECK(verified_empty_root_binding IS NULL OR (verified_empty_root_binding<>'' AND tree_bytes=0)),\n"
-	legacySchema := strings.Replace(workspaceSchema, marker, "", 1)
-	if legacySchema == workspaceSchema {
+	emptySchema := workspaceSchemaWithoutNonemptyReferences()
+	legacySchema := strings.Replace(emptySchema, marker, "", 1)
+	if legacySchema == emptySchema {
 		t.Fatal("legacy schema fixture did not remove the marker column")
 	}
 	if _, err := store.db.ExecContext(t.Context(), legacySchema); err != nil {

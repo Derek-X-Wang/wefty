@@ -159,7 +159,13 @@ func (format ObjectFormat) oidSize() int {
 }
 
 func (s *Store) validate(ref ObjectRef) error {
-	if ref.Size < 0 || len(ref.OID) != s.format.oidSize()*2 || !lowerHexPattern.MatchString(ref.OID) ||
+	return s.format.ValidateReference(ref)
+}
+
+// ValidateReference checks the representation of a full reference, without
+// making any claim about the object's presence or contents.
+func (format ObjectFormat) ValidateReference(ref ObjectRef) error {
+	if ref.Size < 0 || len(ref.OID) != format.oidSize()*2 || !lowerHexPattern.MatchString(ref.OID) ||
 		len(ref.SHA256) != sha256.Size*2 || !lowerHexPattern.MatchString(ref.SHA256) {
 		return ErrInvalid
 	}

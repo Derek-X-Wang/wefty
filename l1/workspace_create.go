@@ -66,6 +66,7 @@ CREATE TABLE workspace_versions (
   writer TEXT NOT NULL CHECK(writer<>''),
   created_ns INTEGER NOT NULL,
   verified_empty_root_binding TEXT CHECK(verified_empty_root_binding IS NULL OR (verified_empty_root_binding<>'' AND tree_bytes=0)),
+  verified_nonempty_references BLOB CHECK(verified_nonempty_references IS NULL OR (verified_empty_root_binding IS NULL AND tree_bytes>0)),
   PRIMARY KEY(workspace_id, version_id),
   FOREIGN KEY(workspace_id, parent_version_id) REFERENCES workspace_versions(workspace_id, version_id)
 );
