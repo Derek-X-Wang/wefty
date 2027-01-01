@@ -12,8 +12,11 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
+	"os/exec"
+	"os/user"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -21,9 +24,13 @@ import (
 	"time"
 
 	"github.com/Derek-X-Wang/wefty/contract"
+	"github.com/Derek-X-Wang/wefty/fabric/local"
+	"github.com/Derek-X-Wang/wefty/internal/connprofile"
 	"github.com/Derek-X-Wang/wefty/internal/execsweep"
+	"github.com/Derek-X-Wang/wefty/internal/fabricconfig"
 	"github.com/Derek-X-Wang/wefty/l1"
 	"github.com/Derek-X-Wang/wefty/l3"
+	"golang.org/x/term"
 )
 
 //go:embed exec_wrapper.sh
@@ -282,11 +289,15 @@ func executeExec(ctx context.Context, clients *apiClients, jsonOutput bool, args
 func observeSubmittedExecRun(ctx context.Context, clients *apiClients, runID, observeNodeID string, capture execCapture, keepRunning, detach, jsonOutput bool, stdout, stderr io.Writer) error {
 	var err error
 	if detach {
-		return printExecDetached(stdout, jsonOutput, runID)
+		if err = printExecDetached(stdout, jsonOutput, runID); err == nil {
+			writeExecAcceptanceHint(ctx, stderr, jsonOutput, runID)
+		}
+		return err
 	}
 	if _, err = fmt.Fprintf(stderr, "wefty: run %s\n", runID); err != nil {
 		return endExecObservation(clients, capture, contract.RunRecord{RunID: runID}, jsonOutput, stdout, stderr, err)
 	}
+	writeExecAcceptanceHint(ctx, stderr, jsonOutput, runID)
 	if ctx.Err() != nil {
 		if keepRunning {
 			return endExecObservation(clients, capture, contract.RunRecord{RunID: runID}, jsonOutput, stdout, stderr, ctx.Err())
@@ -315,13 +326,193 @@ func observeSubmittedExecRun(ctx context.Context, clients *apiClients, runID, ob
 	return result
 }
 
+type execAcceptanceRouteKey struct{}
+
+const standardExecDisplayToken = `"$HOME/.local/bin/wefty"`
+
+// Both streams must belong to a terminal. Verify the binary against the
+// current PATH, then pin its canonical path: the caller's next command may
+// have a different PATH altogether.
+func directExecTerminalBinary(stdout, stderr io.Writer) string {
+	if stdout != os.Stdout || stderr != os.Stderr || !term.IsTerminal(int(os.Stdout.Fd())) || !term.IsTerminal(int(os.Stderr.Fd())) {
+		return ""
+	}
+	account, err := user.Current()
+	if err != nil || !execAcceptanceCallerContext(os.Getenv("HOME"), account.HomeDir, os.Getuid(), os.Geteuid(), os.Getenv) {
+		return ""
+	}
+	binary, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	lookup, err := exec.LookPath("wefty")
+	if err != nil || filepath.Base(os.Args[0]) != "wefty" {
+		return ""
+	}
+	return execAcceptanceDisplayBinary(verifiedExecBinary(binary, lookup), account.HomeDir)
+}
+
+// These are recognizable cases where even a terminal does not establish the
+// caller's ordinary local account. This is not a general wrapper detector.
+func execAcceptanceCallerContext(home, accountHome string, uid, effectiveUID int, getenv func(string) string) bool {
+	if !filepath.IsAbs(home) || home != accountHome || uid == 0 || uid != effectiveUID {
+		return false
+	}
+	for _, name := range []string{"SUDO_USER", "SUDO_UID", "SUDO_COMMAND", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"} {
+		if getenv(name) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func verifiedExecBinary(binary, lookup string) string {
+	if !filepath.IsAbs(binary) || !filepath.IsAbs(lookup) {
+		return ""
+	}
+	canonical, err := filepath.EvalSymlinks(binary)
+	if err != nil || !filepath.IsAbs(canonical) {
+		return ""
+	}
+	actual, err := os.Stat(binary)
+	if err != nil || !actual.Mode().IsRegular() || actual.Mode().Perm()&0111 == 0 {
+		return ""
+	}
+	found, err := os.Stat(lookup)
+	if err != nil || !os.SameFile(actual, found) {
+		return ""
+	}
+	resolved, err := os.Stat(canonical)
+	if err != nil || !os.SameFile(actual, resolved) {
+		return ""
+	}
+	return canonical
+}
+
+// Only the exact canonical setup installation has a fixed, public HOME-relative
+// spelling. Emit the literal shell token, never the caller's actual home path.
+func execAcceptanceDisplayBinary(binary, home string) string {
+	if filepath.IsAbs(home) && filepath.Clean(home) == home && binary == filepath.Join(home, ".local", "bin", "wefty") {
+		return standardExecDisplayToken
+	}
+	if safeExecDisplayPath(binary, home) {
+		return binary
+	}
+	return ""
+}
+
+// Other installation paths must be conventional public locations. Arbitrary
+// checkout paths, private symlink targets and other paths under HOME are omitted.
+func safeExecDisplayPath(binary, home string) bool {
+	switch binary {
+	case "/usr/bin/wefty", "/usr/local/bin/wefty", "/opt/homebrew/bin/wefty", "/opt/local/bin/wefty":
+	default:
+		return false
+	}
+	if home == "" {
+		return true
+	}
+	relative, err := filepath.Rel(home, binary)
+	return err == nil && (relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)))
+}
+
+// The default profile and its client participant are selected for both exec
+// and cancel. Reproduce safe explicit endpoint flags; a named profile, custom
+// socket, legacy embedded tsnet state, or any other selector cannot be exposed.
+// Clear routing environment variables in the copyable command so a wrapper
+// that removed an override from its own environment cannot redirect cancellation.
+func execAcceptanceCancelPrefix(options globalOptions, config fabricconfig.Config, getenv func(string) string, binary string) string {
+	if (binary != standardExecDisplayToken && !safeExecDisplayPath(binary, "")) || options.jsonOutput || options.profilePath != "" || config.AuthKey != "" || config.Ephemeral ||
+		(config.Mode != "plain" && config.ExpectedIdentity == nil) ||
+		options.l1Address == "" || options.l3Address == "" {
+		return ""
+	}
+	environment := []struct{ name, flag string }{
+		{connprofile.EnvironmentVariable, "profile"},
+		{l1AddressEnv, "l1"},
+		{l3AddressEnv, "l3"},
+		{local.SocketEnvironment, ""},
+		{"WEFTY_DEV_PLAIN_USER_ID", ""},
+		{"WEFTY_DEV_PLAIN_DEVICE_ID", ""},
+		{"WEFTY_DEV_PLAIN_FABRIC_ID", ""},
+		{"TS_AUTHKEY", ""},
+		{"TS_CONTROL_URL", ""},
+	}
+	command := "/usr/bin/env"
+	for _, variable := range environment {
+		// The existing resolver deliberately never reads the join credential
+		// for enrolled participants. Preserve that boundary here as well.
+		ignoredCredential := variable.name == "TS_AUTHKEY" && config.ExpectedIdentity != nil
+		if !ignoredCredential && getenv(variable.name) != "" && !options.explicitFlags[variable.flag] {
+			return ""
+		}
+		command += " -u " + variable.name
+	}
+	if binary == standardExecDisplayToken {
+		command += " " + standardExecDisplayToken
+	} else {
+		command += " " + quoteExecShellArgument(binary)
+	}
+	for name := range options.explicitFlags {
+		switch name {
+		case "profile", "fabric", "l1", "l3":
+		default:
+			return ""
+		}
+	}
+	if options.explicitFlags["fabric"] {
+		if config.Mode != "plain" && config.Mode != "tsnet" {
+			return ""
+		}
+		command += " --fabric=" + config.Mode
+	}
+	for _, endpoint := range []struct{ flag, address, standard string }{
+		{"l1", options.l1Address, l3.DefaultL1Address},
+		{"l3", options.l3Address, l3.DefaultL3Address},
+	} {
+		if !options.explicitFlags[endpoint.flag] {
+			continue
+		}
+		// Literal loopback addresses and the public logical defaults contain
+		// no private host names, credentials or arbitrary shell text.
+		address, err := netip.ParseAddrPort(endpoint.address)
+		if endpoint.address != endpoint.standard && (err != nil || !address.Addr().IsLoopback() || address.Addr().Zone() != "" || address.Port() == 0) {
+			return ""
+		}
+		command += " --" + endpoint.flag + "=" + quoteExecShellArgument(endpoint.address)
+	}
+	return command + " cancel"
+}
+
+func writeExecAcceptanceHint(ctx context.Context, stderr io.Writer, jsonOutput bool, runID string) {
+	prefix, _ := ctx.Value(execAcceptanceRouteKey{}).(string)
+	if prefix == "" || jsonOutput || ctx.Err() != nil {
+		return
+	}
+	// New Run IDs are typed, lowercase hexadecimal handles. Other values may
+	// be interpreted as Job IDs by cancel, or contain arbitrary text.
+	id, ok := strings.CutPrefix(runID, "run_")
+	if !ok || len(id) != 32 || strings.ToLower(id) != id {
+		return
+	}
+	if _, err := hex.DecodeString(id); err != nil {
+		return
+	}
+	// This optional notice never changes the observation or exit policy.
+	fmt.Fprintf(stderr, "wefty: cancel only on the same machine, as the same user, with the same HOME and unchanged connection config. Run `%s %s`\n", prefix, runID)
+}
+
+func quoteExecShellArgument(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
 func buildExecWrapper(capture execCapture, argv []string) string {
 	return buildExecWrapperFromTemplate(execWrapper, capture, argv)
 }
 
 // Adapt only a trusted template, before shell-quoting caller data into it.
 func buildExecWrapperFromTemplate(template string, capture execCapture, argv []string) string {
-	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
+	quote := quoteExecShellArgument
 	var input strings.Builder
 	tick, ticks := execHeartbeatSchedule()
 	fmt.Fprintf(&input, "storage=%s\nfolder=%s\nheartbeat_tick=%s\nheartbeat_ticks=%d\ncommand=()\n", quote(capture.Storage), quote(capture.Folder), quote(tick), ticks)

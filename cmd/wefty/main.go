@@ -33,6 +33,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 	ctx = context.WithValue(ctx, execSignalResetKey{}, stop)
+	ctx = context.WithValue(ctx, execAcceptanceRouteKey{}, "")
 	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		report := decideCommandReport(err)
 		report.writeError(os.Stderr, hasJSONFlag(os.Args[1:]))
@@ -234,6 +235,12 @@ func runWithFabricOpener(ctx context.Context, args []string, stdout, stderr io.W
 	config, err := commandFabricConfig(options, commandArgs)
 	if err != nil {
 		return err
+	}
+	// Only the real CLI invocation can offer a copyable cancellation route.
+	// Capture it before opening the Fabric, which may consume environment state.
+	if _, cli := ctx.Value(execAcceptanceRouteKey{}).(string); cli && commandArgs[0] == "exec" && !options.jsonOutput {
+		prefix := execAcceptanceCancelPrefix(options, config, os.Getenv, directExecTerminalBinary(stdout, stderr))
+		ctx = context.WithValue(ctx, execAcceptanceRouteKey{}, prefix)
 	}
 	// Written unconditionally: an inherited WEFTY_FABRIC_PRINT_ENROLLMENT_URL=1
 	// must not survive an explicit --fabric-print-enrollment-url=false (wefty
