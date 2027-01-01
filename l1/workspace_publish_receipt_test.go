@@ -235,7 +235,7 @@ func TestWorkspacePublicationReceiptRollbackThenHeadMoves(t *testing.T) {
 		t.Fatal(err)
 	}
 	expectedHead := workspaceHeadState{VersionID: created.VersionID, Revision: 1, ObjectFormat: created.ObjectFormat}
-	receipt, err := f.root.settleWorkspacePublication(t.Context(), request, requestHash, expectedHead, later.Tree, errors.New("uncertain original commit"))
+	receipt, err := f.root.settleWorkspacePublication(t.Context(), request, requestHash, expectedHead, later.Tree, nil, errors.New("uncertain original commit"))
 	if errorCode(err) != contract.ErrorIdempotencyConflict || receipt != (workspaceVersionReceipt{}) {
 		t.Fatalf("uncertain readback of changed intent = %+v, %v; want idempotency conflict", receipt, err)
 	}

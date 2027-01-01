@@ -75,6 +75,22 @@ func (r *databaseReads) workspacePublication(ctx context.Context, request worksp
 		revision < 2 || revision-1 != request.ExpectedHeadRevision || storedFormat != string(format) {
 		return workspaceVersionReceipt{}, false, protocolError(contract.ErrorConflict, "inconsistent Workspace publication receipt")
 	}
+	// Old layouts retain their original receipt semantics. On the new layout,
+	// a nonempty publication must still have its exact record; a replay never
+	// recreates missing metadata from the request or the head.
+	supported, err := r.workspaceReferenceSchema(ctx)
+	if err != nil {
+		return workspaceVersionReceipt{}, false, err
+	}
+	if supported && version.Tree.Size > 0 {
+		binding, _, err := r.workspaceRootBinding(ctx)
+		if err != nil {
+			return workspaceVersionReceipt{}, false, err
+		}
+		if _, err := r.workspaceNonemptyReferences(ctx, version.WorkspaceID, version.VersionID, binding); err != nil {
+			return workspaceVersionReceipt{}, false, err
+		}
+	}
 	return workspaceVersionReceipt{
 		WorkspaceID:     version.WorkspaceID,
 		VersionID:       version.VersionID,
@@ -94,13 +110,16 @@ func (r *databaseReads) workspacePublication(ctx context.Context, request worksp
 // and tree this transaction tried to publish.
 // Absence after a failed commit does not establish rollback; the same key is
 // required with the original request for any later retry.
-func (r *workspaceRoot) settleWorkspacePublication(ctx context.Context, request workspaceGuardedPublishRequest, requestHash string, expectedHead workspaceHeadState, tree workspaceblob.Tree, commitErr error) (workspaceVersionReceipt, error) {
+func (r *workspaceRoot) settleWorkspacePublication(ctx context.Context, request workspaceGuardedPublishRequest, requestHash string, expectedHead workspaceHeadState, tree workspaceblob.Tree, refs map[string]workspaceblob.ObjectRef, commitErr error) (workspaceVersionReceipt, error) {
 	var receipt workspaceVersionReceipt
 	var found bool
 	readErr := r.store.withReadSnapshot(context.WithoutCancel(ctx), nil, func(ctx context.Context, reads readModel) error {
 		var err error
 		receipt, found, err = reads.workspacePublication(ctx, request, requestHash, expectedHead.ObjectFormat)
-		return err
+		if err != nil || !found {
+			return err
+		}
+		return checkWorkspacePublicationReferences(ctx, reads, receipt, r.binding, refs)
 	})
 	if readErr == nil && found {
 		if receipt.ParentVersionID == expectedHead.VersionID && receipt.Tree == tree {

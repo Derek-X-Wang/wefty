@@ -55,7 +55,71 @@ var (
 // succeeded. As with durable.SyncDir, storage must honor the platform's sync
 // guarantees (Go on Darwin can fall back to fsync if F_FULLFSYNC is unsupported).
 // Failure confers no confirmation of the tree, even if some syncs succeeded.
-func (s *Store) ConfirmTree(root Tree, references map[string]ObjectRef, limits ConfirmationLimits) (err error) {
+func (s *Store) ConfirmTree(root Tree, references map[string]ObjectRef, limits ConfirmationLimits) error {
+	_, err := s.ConfirmTreeReferences(root, references, limits)
+	return err
+}
+
+// ConfirmTreeReferences has the same requirements as ConfirmTree. On success
+// it returns exactly the reachable child references, excluding the root and
+// ignoring unrelated input. No reference set escapes a failed confirmation.
+func (s *Store) ConfirmTreeReferences(root Tree, references map[string]ObjectRef, limits ConfirmationLimits) (reachable map[string]ObjectRef, err error) {
+	if err := s.validateReferenceWalk(root, references, limits); err != nil {
+		return nil, err
+	}
+	objects, err := openDirectory(s.root, "objects", false)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		err = errors.Join(err, objects.Close())
+		if err != nil {
+			reachable = nil
+		}
+	}()
+	reachable, err = s.walkReferences(root, references, limits, func(kind string, ref ObjectRef, storedBytes *int64) ([]TreeEntry, error) {
+		return s.confirmObject(objects, kind, ref, storedBytes)
+	})
+	if err != nil {
+		return nil, err
+	}
+	// Each fanout directory has already been synced after its verified file.
+	// Persist their names in objects, then objects' name in the Workspace root.
+	if err := syncConfirmedDir(objects); err != nil {
+		return nil, err
+	}
+	if err := syncConfirmedDir(s.root); err != nil {
+		return nil, err
+	}
+	return reachable, nil
+}
+
+// CheckTreeReferences verifies the exact reference set's shape and tree
+// bodies without syncing or opening blobs. It is for metadata already
+// independently trusted at publication. A point reader must still verify
+// the selected blob against its recorded reference. The tree reads retain
+// GetTree's existing compressed-byte behavior, while the walk bounds raw
+// bytes, depth, entries and objects.
+func (s *Store) CheckTreeReferences(root Tree, references map[string]ObjectRef, limits ConfirmationLimits) error {
+	if err := s.validateReferenceWalk(root, references, limits); err != nil {
+		return err
+	}
+	reachable, err := s.walkReferences(root, references, limits, func(kind string, ref ObjectRef, _ *int64) ([]TreeEntry, error) {
+		if kind == "tree" {
+			return s.GetTree(Tree(ref))
+		}
+		return nil, nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(reachable) != len(references) {
+		return fmt.Errorf("%w: extraneous recorded references", ErrInvalid)
+	}
+	return nil
+}
+
+func (s *Store) validateReferenceWalk(root Tree, references map[string]ObjectRef, limits ConfirmationLimits) error {
 	if limits.Depth <= 0 || limits.Objects <= 0 || limits.Entries <= 0 ||
 		limits.RawBytes <= 0 || limits.StoredBytes <= 0 {
 		return fmt.Errorf("%w: confirmation requires positive limits", ErrInvalid)
@@ -66,12 +130,11 @@ func (s *Store) ConfirmTree(root Tree, references map[string]ObjectRef, limits C
 	if ref, ok := references[root.OID]; ok && ref != ObjectRef(root) {
 		return fmt.Errorf("%w: conflicting root reference", ErrInvalid)
 	}
-	objects, err := openDirectory(s.root, "objects", false)
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, objects.Close()) }()
+	return nil
+}
 
+func (s *Store) walkReferences(root Tree, references map[string]ObjectRef, limits ConfirmationLimits,
+	visitObject func(string, ObjectRef, *int64) ([]TreeEntry, error)) (map[string]ObjectRef, error) {
 	// Depth-first traversal with a postorder height for each completed object.
 	// Height zero in seen means the object is on the active path. A completed
 	// shared subtree still contributes its entire height on subsequent paths.
@@ -90,33 +153,33 @@ func (s *Store) ConfirmTree(root Tree, references map[string]ObjectRef, limits C
 		current := &stack[len(stack)-1]
 		if current.height == 0 {
 			if len(stack) > limits.Depth {
-				return fmt.Errorf("%w: confirmation depth limit exceeded", ErrInvalid)
+				return nil, fmt.Errorf("%w: confirmation depth limit exceeded", ErrInvalid)
 			}
 			if err := s.validate(current.ref); err != nil {
-				return err
+				return nil, err
 			}
 			if previous, ok := seen[current.ref.OID]; ok {
 				if previous.ref != current.ref || previous.kind != current.kind {
-					return fmt.Errorf("%w: conflicting reachable object reference or type", ErrIntegrity)
+					return nil, fmt.Errorf("%w: conflicting reachable object reference or type", ErrIntegrity)
 				}
 				if previous.height == 0 {
-					return fmt.Errorf("%w: cycle in reachable tree", ErrIntegrity)
+					return nil, fmt.Errorf("%w: cycle in reachable tree", ErrIntegrity)
 				}
 				if previous.height > limits.Depth-len(stack)+1 {
-					return fmt.Errorf("%w: confirmation depth limit exceeded", ErrInvalid)
+					return nil, fmt.Errorf("%w: confirmation depth limit exceeded", ErrInvalid)
 				}
 				current.height = previous.height
 			} else {
 				if len(seen) == limits.Objects || current.ref.Size > limits.RawBytes {
-					return fmt.Errorf("%w: confirmation object or raw byte limit exceeded", ErrInvalid)
+					return nil, fmt.Errorf("%w: confirmation object or raw byte limit exceeded", ErrInvalid)
 				}
 				limits.RawBytes -= current.ref.Size
-				entries, err := s.confirmObject(objects, current.kind, current.ref, &limits.StoredBytes)
+				entries, err := visitObject(current.kind, current.ref, &limits.StoredBytes)
 				if err != nil {
-					return fmt.Errorf("confirm %s %s: %w", current.kind, current.ref.OID, err)
+					return nil, fmt.Errorf("confirm %s %s: %w", current.kind, current.ref.OID, err)
 				}
 				if len(entries) > limits.Entries {
-					return fmt.Errorf("%w: confirmation entry limit exceeded", ErrInvalid)
+					return nil, fmt.Errorf("%w: confirmation entry limit exceeded", ErrInvalid)
 				}
 				limits.Entries -= len(entries)
 				seen[current.ref.OID] = current.visit
@@ -129,7 +192,7 @@ func (s *Store) ConfirmTree(root Tree, references map[string]ObjectRef, limits C
 			current.children = current.children[1:]
 			ref, ok := references[child.OID]
 			if !ok || ref.OID != child.OID {
-				return fmt.Errorf("%w: missing or mismatched child reference", ErrInvalid)
+				return nil, fmt.Errorf("%w: missing or mismatched child reference", ErrInvalid)
 			}
 			kind := "blob"
 			if child.Mode == Directory {
@@ -146,12 +209,13 @@ func (s *Store) ConfirmTree(root Tree, references map[string]ObjectRef, limits C
 			parent.height = max(parent.height, height+1)
 		}
 	}
-	// Each fanout directory has already been synced after its verified file.
-	// Persist their names in objects, then objects' name in the Workspace root.
-	if err := syncConfirmedDir(objects); err != nil {
-		return err
+	reachable := make(map[string]ObjectRef, len(seen)-1)
+	for oid, object := range seen {
+		if oid != root.OID {
+			reachable[oid] = object.ref
+		}
 	}
-	return syncConfirmedDir(s.root)
+	return reachable, nil
 }
 
 func (s *Store) confirmObject(objects *os.Root, kind string, ref ObjectRef, storedBytes *int64) (entries []TreeEntry, err error) {

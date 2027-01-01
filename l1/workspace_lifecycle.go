@@ -478,9 +478,10 @@ type workspaceGuardedPublishRequest struct {
 }
 
 // workspaceVersionReceipt is returned only when the version metadata and head
-// update committed durably in SQLite. SettledReadback describes the legacy
-// one-call settlement path. Keyed publications return the same durable result
-// on success, settlement and replay, with SettledReadback false.
+// update committed durably in SQLite, together with the complete reference
+// record for nonempty publications on the candidate schema. SettledReadback
+// describes the legacy one-call settlement path. Keyed publications return the
+// same durable result on success, settlement and replay, with SettledReadback false.
 type workspaceVersionReceipt struct {
 	WorkspaceID     string                     `json:"workspace_id"`
 	VersionID       string                     `json:"version_id"`
@@ -551,7 +552,7 @@ func (r *workspaceRoot) publishGuardedVersion(ctx context.Context, guard *worksp
 	// Preflight read snapshot (bounded L1 read, no SQLite write lock).
 	var head workspaceHeadState
 	var original workspaceVersionReceipt
-	var replayed bool
+	var replayed, recordReferences bool
 	if err := r.store.withReadSnapshot(ctx, nil, func(ctx context.Context, reads readModel) error {
 		storedBinding, _, err := reads.workspaceRootBinding(ctx)
 		if err != nil {
@@ -576,6 +577,10 @@ func (r *workspaceRoot) publishGuardedVersion(ctx context.Context, guard *worksp
 				return err
 			}
 		}
+		recordReferences, err = reads.workspaceReferenceSchema(ctx)
+		if err != nil {
+			return err
+		}
 		if request.IdempotencyKey != "" {
 			// Replay the original intent before comparing against the current head.
 			original, replayed, err = reads.workspacePublication(ctx, request, requestHash, head.ObjectFormat)
@@ -596,7 +601,11 @@ func (r *workspaceRoot) publishGuardedVersion(ctx context.Context, guard *worksp
 
 	// Stage objects and confirm tree durability under the pinned lifecycle
 	// guard use, with no SQLite write lock held.
-	tree, err := stageAndConfirmWorkspaceTree(r.store, use, head.ObjectFormat, request.Files, request.Limits)
+	limits := request.Limits
+	if recordReferences && len(request.Files) != 0 {
+		limits = boundedWorkspaceReferenceLimits(limits)
+	}
+	tree, refs, err := stageAndConfirmWorkspaceTree(r.store, use, head.ObjectFormat, request.Files, limits)
 	if err != nil {
 		return workspaceVersionReceipt{}, err
 	}
@@ -608,16 +617,20 @@ func (r *workspaceRoot) publishGuardedVersion(ctx context.Context, guard *worksp
 		return workspaceVersionReceipt{}, err
 	}
 
-	return r.commitGuardedVersion(ctx, use, request, requestHash, head, tree)
+	if !recordReferences {
+		refs = nil
+	}
+	return r.commitGuardedVersion(ctx, use, request, requestHash, head, tree, refs, recordReferences)
 }
 
-func stageAndConfirmWorkspaceTree(store *Store, use *workspaceGuardUse, format workspaceblob.ObjectFormat, files []workspaceStagedFile, limits workspaceblob.ConfirmationLimits) (tree workspaceblob.Tree, err error) {
+func stageAndConfirmWorkspaceTree(store *Store, use *workspaceGuardUse, format workspaceblob.ObjectFormat, files []workspaceStagedFile, limits workspaceblob.ConfirmationLimits) (tree workspaceblob.Tree, reachable map[string]workspaceblob.ObjectRef, err error) {
 	blobStore, err := use.openBlobStore(format)
 	if err != nil {
-		return workspaceblob.Tree{}, err
+		return workspaceblob.Tree{}, nil, err
 	}
 	defer func() {
 		if closeErr := blobStore.Close(); closeErr != nil {
+			reachable = nil
 			err = errors.Join(err, internalError(closeErr, "close Workspace blob store"))
 		}
 	}()
@@ -633,7 +646,7 @@ func stageAndConfirmWorkspaceTree(store *Store, use *workspaceGuardUse, format w
 		blobs[i] = blob
 		refs[blob.OID] = blob
 		if len(refs) >= limits.Objects {
-			return workspaceblob.Tree{}, internalError(fmt.Errorf("%w: confirmation object or raw byte limit exceeded", workspaceblob.ErrInvalid), "confirm Workspace tree")
+			return workspaceblob.Tree{}, nil, internalError(fmt.Errorf("%w: confirmation object or raw byte limit exceeded", workspaceblob.ErrInvalid), "confirm Workspace tree")
 		}
 	}
 
@@ -641,7 +654,7 @@ func stageAndConfirmWorkspaceTree(store *Store, use *workspaceGuardUse, format w
 	for i, file := range files {
 		blob := blobs[i]
 		if err := blobStore.Put(blob, bytes.NewReader(file.Body)); err != nil {
-			return workspaceblob.Tree{}, internalError(err, "stage Workspace blob")
+			return workspaceblob.Tree{}, nil, internalError(err, "stage Workspace blob")
 		}
 		entries = append(entries, workspaceblob.TreeEntry{
 			Name: file.Name,
@@ -650,16 +663,17 @@ func stageAndConfirmWorkspaceTree(store *Store, use *workspaceGuardUse, format w
 		})
 	}
 	if err := store.reconfigurationCheckpoint("workspace_publish_staging"); err != nil {
-		return workspaceblob.Tree{}, err
+		return workspaceblob.Tree{}, nil, err
 	}
 	tree, err = blobStore.PutTree(entries, refs)
 	if err != nil {
-		return workspaceblob.Tree{}, internalError(err, "stage Workspace tree")
+		return workspaceblob.Tree{}, nil, internalError(err, "stage Workspace tree")
 	}
-	if err := blobStore.ConfirmTree(tree, refs, limits); err != nil {
-		return workspaceblob.Tree{}, internalError(err, "confirm Workspace tree")
+	reachable, err = blobStore.ConfirmTreeReferences(tree, refs, limits)
+	if err != nil {
+		return workspaceblob.Tree{}, nil, internalError(err, "confirm Workspace tree")
 	}
-	return tree, nil
+	return tree, reachable, nil
 }
 
 // commitGuardedVersion serializes the commit-time revocation/head check and
@@ -667,9 +681,22 @@ func stageAndConfirmWorkspaceTree(store *Store, use *workspaceGuardUse, format w
 // filesystem lifecycle lock inside the transaction, keeps the caller's active
 // use pinned across commit and uncertain-commit readback, and distinguishes a
 // pre-commit refusal from a committed-but-lost-reply outcome via bounded
-// readback.
-func (r *workspaceRoot) commitGuardedVersion(ctx context.Context, use *workspaceGuardUse, request workspaceGuardedPublishRequest, requestHash string, expectedHead workspaceHeadState, tree workspaceblob.Tree) (workspaceVersionReceipt, error) {
+// readback. refs must be the exact output of confirmation of tree under this
+// pinned use (nil for the recognized old schema).
+func (r *workspaceRoot) commitGuardedVersion(ctx context.Context, use *workspaceGuardUse, request workspaceGuardedPublishRequest, requestHash string, expectedHead workspaceHeadState, tree workspaceblob.Tree, refs map[string]workspaceblob.ObjectRef, recordReferences bool) (workspaceVersionReceipt, error) {
 	versionID := newID("workspace_version")
+	var referenceData []byte
+	if recordReferences && tree.Size > 0 {
+		record := workspaceNonemptyReferenceRecord{
+			WorkspaceID: request.WorkspaceID, VersionID: versionID, RootBinding: r.binding,
+			ObjectFormat: expectedHead.ObjectFormat, Tree: tree, ChildCount: len(refs), References: refs,
+		}
+		var err error
+		referenceData, err = record.encode()
+		if err != nil {
+			return workspaceVersionReceipt{}, err
+		}
+	}
 	write, err := r.store.beginWriteTransaction(ctx, nil)
 	if err != nil {
 		return workspaceVersionReceipt{}, internalError(err, "begin Workspace version publication")
@@ -705,12 +732,28 @@ func (r *workspaceRoot) commitGuardedVersion(ctx context.Context, use *workspace
 			return workspaceVersionReceipt{}, err
 		}
 	}
+	supported, err := reads.workspaceReferenceSchema(write.ctx)
+	if err != nil {
+		return workspaceVersionReceipt{}, err
+	}
+	if supported != recordReferences {
+		return workspaceVersionReceipt{}, protocolError(contract.ErrorConflict, "Workspace reference schema changed before publication")
+	}
 	if request.IdempotencyKey != "" {
 		// A concurrent caller may have committed this key while we staged the
 		// tree. Resolve it under the write fence before testing the moving head.
 		original, found, err := reads.workspacePublication(write.ctx, request, requestHash, currentHead.ObjectFormat)
-		if err != nil || found {
-			return original, err
+		if err != nil {
+			return workspaceVersionReceipt{}, err
+		}
+		if found {
+			if recordReferences && tree.Size > 0 && (original.Tree != tree || original.ParentVersionID != expectedHead.VersionID) {
+				return workspaceVersionReceipt{}, protocolError(contract.ErrorConflict, "Workspace publication receipt does not match confirmation")
+			}
+			if err := checkWorkspacePublicationReferences(write.ctx, reads, original, r.binding, refs); err != nil {
+				return workspaceVersionReceipt{}, err
+			}
+			return original, nil
 		}
 	}
 	if currentHead.VersionID != expectedHead.VersionID || currentHead.Revision != request.ExpectedHeadRevision {
@@ -719,10 +762,17 @@ func (r *workspaceRoot) commitGuardedVersion(ctx context.Context, use *workspace
 
 	now := write.at.UnixNano()
 	newRevision := request.ExpectedHeadRevision + 1
-	if _, err := write.tx.ExecContext(write.ctx, `INSERT INTO workspace_versions(
+	versionStatement := `INSERT INTO workspace_versions(
 		workspace_id, version_id, parent_version_id, tree_oid, tree_sha256, tree_bytes, writer, created_ns)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
-		request.WorkspaceID, versionID, currentHead.VersionID, tree.OID, tree.SHA256, tree.Size, request.Writer, now); err != nil {
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?)`
+	versionArguments := []any{request.WorkspaceID, versionID, currentHead.VersionID, tree.OID, tree.SHA256, tree.Size, request.Writer, now}
+	if referenceData != nil {
+		versionStatement = `INSERT INTO workspace_versions(
+			workspace_id, version_id, parent_version_id, tree_oid, tree_sha256, tree_bytes, writer, created_ns, verified_nonempty_references)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		versionArguments = append(versionArguments, referenceData)
+	}
+	if _, err := write.tx.ExecContext(write.ctx, versionStatement, versionArguments...); err != nil {
 		return workspaceVersionReceipt{}, internalError(err, "store Workspace version")
 	}
 	result, err := write.tx.ExecContext(write.ctx, `UPDATE workspace_refs
@@ -770,7 +820,7 @@ func (r *workspaceRoot) commitGuardedVersion(ctx context.Context, use *workspace
 
 	_ = write.rollback()
 	if request.IdempotencyKey != "" {
-		return r.settleWorkspacePublication(ctx, request, requestHash, currentHead, tree, commitErr)
+		return r.settleWorkspacePublication(ctx, request, requestHash, currentHead, tree, refs, commitErr)
 	}
 	// Commit may have succeeded before the reply or context failed. Read back
 	// this exact unique versionID through the bounded read pool.
@@ -779,7 +829,13 @@ func (r *workspaceRoot) commitGuardedVersion(ctx context.Context, use *workspace
 	readErr := r.store.withReadSnapshot(context.WithoutCancel(ctx), nil, func(ctx context.Context, reads readModel) error {
 		var err error
 		committed, committedFound, err = reads.workspaceVersionRecord(ctx, request.WorkspaceID, versionID)
-		return err
+		if err != nil || !committedFound {
+			return err
+		}
+		return checkWorkspacePublicationReferences(ctx, reads, workspaceVersionReceipt{
+			WorkspaceID: committed.WorkspaceID, VersionID: committed.VersionID, Tree: committed.Tree,
+			ObjectFormat: currentHead.ObjectFormat,
+		}, r.binding, refs)
 	})
 	if readErr == nil && committedFound &&
 		committed.ParentVersionID == currentHead.VersionID &&
