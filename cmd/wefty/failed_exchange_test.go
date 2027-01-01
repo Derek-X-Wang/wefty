@@ -36,8 +36,12 @@ func TestHTTPFailedExchangeAdapters(t *testing.T) {
 				continue
 			}
 			t.Run(adapter+"/"+failure, func(t *testing.T) {
-				budget := 150 * time.Millisecond
-				if strings.HasPrefix(failure, "cancel-") {
+				// Leave room for the exchange to reach the expected failure phase
+				// when the test is not exercising a deadline or cancellation.
+				budget := 10 * time.Second
+				if failure == "header-timeout" || failure == "stalled-body" {
+					budget = 150 * time.Millisecond
+				} else if strings.HasPrefix(failure, "cancel-") {
 					budget = time.Second
 				}
 				ctx, cancel := context.WithTimeout(t.Context(), budget)
