@@ -128,10 +128,17 @@ func newUpgradeFailureFixtureWithServices(t *testing.T, hook func(*Agent), lease
 	f.request = UpgradeServiceQuiescence{OperationID: "upgrade", NodeID: "node", AgentGenerationID: "generation", BootSessionID: "boot"}
 	for i := range services {
 		dir := t.TempDir()
-		service, _, err := store.CreateJob(t.Context(), contract.JobSpec{SchemaVersion: contract.SchemaVersionV1, DispatchKey: fmt.Sprintf("service-%d", i), Class: contract.JobClassService, Kind: contract.JobKindProcess, Restart: contract.RestartNever, RoutingTags: []string{"linux"}, Execution: contract.ExecutionSpec{Executable: contract.ExecutableSpec{Path: "/bin/sh"}, Argv: []string{"sh", "-c", `trap 'exit 0' TERM; while :; do sleep 0.05; done`}, WorkingDirectory: dir}})
+		ready := filepath.Join(dir, "ready")
+		service, _, err := store.CreateJob(t.Context(), contract.JobSpec{SchemaVersion: contract.SchemaVersionV1, DispatchKey: fmt.Sprintf("service-%d", i), Class: contract.JobClassService, Kind: contract.JobKindProcess, Restart: contract.RestartNever, RoutingTags: []string{"linux"}, Execution: contract.ExecutionSpec{Executable: contract.ExecutableSpec{Path: "/bin/sh"}, Argv: []string{"sh", "-c", `trap 'exit 0' TERM; touch "$1" || exit 1; while :; do sleep 0.05; done`, "sh", ready}, WorkingDirectory: dir}})
 		if err != nil {
 			t.Fatal(err)
 		}
+		// Lease renewal can mark a process job running before managed service
+		// data is prepared. Wait for the actual payload before writing keep.
+		retirementWait(t, "service payload ready", func() bool {
+			_, err := os.Stat(ready)
+			return err == nil
+		})
 		retirementWait(t, "service running", func() bool {
 			j, err := store.GetJob(t.Context(), service.JobID)
 			return err == nil && j.State == contract.JobRunning
