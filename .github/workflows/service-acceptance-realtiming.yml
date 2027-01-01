@@ -596,7 +596,8 @@ jobs:
         run: |
           mkdir -p "$WEFTY_REALTIME_EVIDENCE_DIR"
           diagnostics_status="$WEFTY_REALTIME_EVIDENCE_DIR/linux-oci-diagnostics.status.txt"
-          : > "$diagnostics_status"
+          # Preserve fault phases recorded before the test failed.
+          : >> "$diagnostics_status"
           set +e
           sudo journalctl --boot --no-pager --utc --output=short-precise \
             -u wefty-oci-helper-realtiming.service \

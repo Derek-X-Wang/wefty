@@ -377,6 +377,29 @@ func TestAcceptanceImageWorkflowContract(t *testing.T) {
 				t.Fatalf("%s realtiming diagnostics are missing %q", name, required)
 			}
 		}
+		diagnostics, upload := -1, -1
+		for i, step := range fixture.workflow.Jobs["service-acceptance-realtiming"].Steps {
+			switch step.Name {
+			case "Capture Linux OCI service diagnostics":
+				if step.If != "${{ always() && runner.os == 'Linux' }}" ||
+					step.Env["WEFTY_REALTIME_EVIDENCE_DIR"] != "${{ runner.temp }}/service-acceptance-realtiming" ||
+					!strings.Contains(step.Run, `diagnostics_status="$WEFTY_REALTIME_EVIDENCE_DIR/linux-oci-diagnostics.status.txt"`) ||
+					!strings.Contains(step.Run, `: >> "$diagnostics_status"`) ||
+					strings.Contains(step.Run, ` > "$diagnostics_status"`) {
+					t.Fatalf("%s must preserve fault evidence in unconditional Linux diagnostics", name)
+				}
+				diagnostics = i
+			case "Upload service acceptance evidence":
+				if step.If != "${{ always() }}" || !strings.HasPrefix(step.Uses, "actions/upload-artifact@") ||
+					step.With["path"] != "${{ runner.temp }}/service-acceptance-realtiming" {
+					t.Fatalf("%s must upload the existing evidence directory even after failure", name)
+				}
+				upload = i
+			}
+		}
+		if diagnostics < 0 || upload <= diagnostics {
+			t.Fatalf("%s must capture diagnostics before uploading evidence", name)
+		}
 		assertRegistryFaultAction(t, name, faultText, "disable-registry",
 			"iptables -I OUTPUT 1 -p tcp --dport 443 -m conntrack --ctstate NEW -m owner --uid-owner 0 -j REJECT")
 		assertRegistryFaultAction(t, name, faultText, "enable-registry",
