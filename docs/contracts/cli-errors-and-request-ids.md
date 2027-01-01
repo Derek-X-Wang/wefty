@@ -117,7 +117,9 @@ consecutive retries before returning the last answer.
 ## Run log paging
 
 `wefty logs RUN_ID` reads one page by default. `--limit` caps events per
-page (default 200); the read cutoff may return fewer. `--cursor CURSOR`
+page (default 200); the read cutoff or encoded response size budget may
+return fewer. A single large retained event can be returned on its own.
+`--cursor CURSOR`
 continues after a previous page's `next_cursor`, including with `--follow`.
 A nonempty plain page probes the next cursor with limit 1. If more events
 exist, stderr says `wefty: more log events exist; resume with --cursor CURSOR, use --tail 50 for the end, or use --all`.

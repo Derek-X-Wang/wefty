@@ -38,6 +38,10 @@ const (
 	MaxLogBatchEvents     = 256
 	MaxLogEventBytes      = 4 << 20
 	MaxLogUploadBodyBytes = 20 << 20
+	// Ordinary log pages fit the ledger's 2 MiB response budget. A single
+	// legal event can be larger after base64 encoding; allow it on its own.
+	logPageTargetBytes   = 2 << 20
+	logPageEnvelopeBytes = 1024
 	// MaxResultUploadBodyBytes bounds the request body of a result upload. It
 	// leaves room for the base64 expansion of a document at
 	// contract.MaxUploadedResultBytes plus the small envelope around it; the
@@ -4693,6 +4697,8 @@ WHERE job_id=? AND ordinal>? ORDER BY ordinal LIMIT ?`, jobID, after, limit)
 	defer rows.Close()
 	page := LogPage{Events: []contract.LogEvent{}}
 	last := after
+	// Reserve room for the cursor, truncation marker, and JSON envelope.
+	pageBytes := logPageEnvelopeBytes
 	for rows.Next() {
 		if len(page.Events) > 0 && r.pageCutoffReached() {
 			break
@@ -4706,8 +4712,25 @@ WHERE job_id=? AND ordinal>? ORDER BY ordinal LIMIT ?`, jobID, after, limit)
 		if err != nil {
 			return LogPage{}, internalError(err, "decode authoritative log event")
 		}
+		// Count the JSON wire size, including base64 expansion, without
+		// encoding the payload again inside the Read snapshot.
+		document, err := storedLogEventDocument(event)
+		if err != nil {
+			return LogPage{}, internalError(err, "measure log event")
+		}
+		eventBytes := len(document) + 1 // Allow a separating comma.
+		if len(event.Bytes) != 0 {
+			eventBytes += len(`,"bytes":""`) + base64.StdEncoding.EncodedLen(len(event.Bytes))
+		}
+		if len(page.Events) > 0 && pageBytes+eventBytes > logPageTargetBytes {
+			break
+		}
+		pageBytes += eventBytes
 		page.Events = append(page.Events, event)
 		last = ordinal
+		if pageBytes >= logPageTargetBytes {
+			break
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return LogPage{}, internalError(err, "iterate job logs")
