@@ -78,7 +78,7 @@ func (s *Store) ConfirmTreeReferences(root Tree, references map[string]ObjectRef
 		}
 	}()
 	reachable, err = s.walkReferences(root, references, limits, func(kind string, ref ObjectRef, storedBytes *int64) ([]TreeEntry, error) {
-		return s.confirmObject(objects, kind, ref, storedBytes)
+		return s.readReferencedObject(objects, kind, ref, storedBytes, true)
 	})
 	if err != nil {
 		return nil, err
@@ -109,6 +109,33 @@ func (s *Store) CheckTreeReferences(root Tree, references map[string]ObjectRef, 
 			return s.GetTree(Tree(ref))
 		}
 		return nil, nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(reachable) != len(references) {
+		return fmt.Errorf("%w: extraneous recorded references", ErrInvalid)
+	}
+	return nil
+}
+
+// CheckCompleteTreeReferences checks the exact recorded child set and every
+// reachable tree and blob against its trusted reference, using the same bounds
+// as confirmation. The caller must hold the Workspace lifecycle protection
+// and keep the reference map stable. Each distinct object is read once; blob
+// bodies are discarded. This read-only check grants neither authority nor
+// durability confirmation and returns no content.
+func (s *Store) CheckCompleteTreeReferences(root Tree, references map[string]ObjectRef, limits ConfirmationLimits) (err error) {
+	if err := s.validateReferenceWalk(root, references, limits); err != nil {
+		return err
+	}
+	objects, err := openDirectory(s.root, "objects", false)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, objects.Close()) }()
+	reachable, err := s.walkReferences(root, references, limits, func(kind string, ref ObjectRef, storedBytes *int64) ([]TreeEntry, error) {
+		return s.readReferencedObject(objects, kind, ref, storedBytes, false)
 	})
 	if err != nil {
 		return err
@@ -218,7 +245,7 @@ func (s *Store) walkReferences(root Tree, references map[string]ObjectRef, limit
 	return reachable, nil
 }
 
-func (s *Store) confirmObject(objects *os.Root, kind string, ref ObjectRef, storedBytes *int64) (entries []TreeEntry, err error) {
+func (s *Store) readReferencedObject(objects *os.Root, kind string, ref ObjectRef, storedBytes *int64, confirm bool) (entries []TreeEntry, err error) {
 	if kind == "tree" && ref.Size > maxTreeBytes {
 		return nil, ErrInvalid
 	}
@@ -232,7 +259,7 @@ func (s *Store) confirmObject(objects *os.Root, kind string, ref ObjectRef, stor
 	if kind == "tree" {
 		dst = &body
 	}
-	if err := s.read(dir, kind, ref, dst, storedBytes); err != nil {
+	if err := s.read(dir, kind, ref, dst, storedBytes, confirm); err != nil {
 		return nil, err
 	}
 	if kind == "tree" {
@@ -241,8 +268,10 @@ func (s *Store) confirmObject(objects *os.Root, kind string, ref ObjectRef, stor
 			return nil, fmt.Errorf("%w: malformed stored tree: %w", ErrIntegrity, err)
 		}
 	}
-	if err := syncConfirmedDir(dir); err != nil {
-		return nil, err
+	if confirm {
+		if err := syncConfirmedDir(dir); err != nil {
+			return nil, err
+		}
 	}
 	return entries, nil
 }

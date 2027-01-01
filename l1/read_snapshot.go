@@ -36,6 +36,7 @@ type readModel interface {
 	workspaceReferenceSchema(context.Context) (bool, error)
 	workspaceNonemptyReferences(context.Context, string, string, string) (workspaceNonemptyReferenceRecord, error)
 	workspaceEmptyReferences(context.Context, string, string, string) (workspaceEmptyReferenceRecord, error)
+	workspaceIntegrityReferences(context.Context, string, string, string) (workspaceblob.ObjectFormat, workspaceblob.Tree, map[string]workspaceblob.ObjectRef, error)
 	workspacePublication(context.Context, workspaceGuardedPublishRequest, string, workspaceblob.ObjectFormat) (workspaceVersionReceipt, bool, error)
 	computerBackupsPage(context.Context, string, string, string, int) (BackupList, error)
 	computerViewComputerBackupOperationForKey(ctx context.Context, computerID, idempotencyKey string) (ComputerBackupOperationOutcome, error)

@@ -213,7 +213,7 @@ func (s *Store) putObject(kind string, ref ObjectRef, src io.Reader) (err error)
 	// As in durable.CreateFile, linking a synced staging file cannot overwrite
 	// another writer's object. The link is entirely within this Workspace.
 	if err := dir.Link(stage, name); errors.Is(err, fs.ErrExist) {
-		return s.read(dir, kind, ref, io.Discard, nil)
+		return s.read(dir, kind, ref, io.Discard, nil, false)
 	} else if err != nil {
 		return err
 	}
@@ -253,14 +253,13 @@ func (s *Store) getObject(kind string, ref ObjectRef, dst io.Writer) error {
 		return err
 	}
 	defer dir.Close()
-	return s.read(dir, kind, ref, dst, nil)
+	return s.read(dir, kind, ref, dst, nil, false)
 }
 
-// A non-nil confirmStoredBytes opts into durability confirmation, with a
-// remaining budget for compressed file bytes. Ordinary reads retain their
-// existing error behavior. Confirmation owns the verified file descriptor
-// through both Sync and Close.
-func (s *Store) read(dir *os.Root, kind string, ref ObjectRef, dst io.Writer, confirmStoredBytes *int64) (err error) {
+// A non-nil storedBytes bounds compressed file bytes and checks close errors.
+// Ordinary reads retain their existing error behavior. Durability confirmation
+// additionally syncs the verified file descriptor before closing it.
+func (s *Store) read(dir *os.Root, kind string, ref ObjectRef, dst io.Writer, storedBytes *int64, confirm bool) (err error) {
 	name := ref.OID[2:]
 	info, err := dir.Lstat(name)
 	if err != nil {
@@ -274,11 +273,11 @@ func (s *Store) read(dir *os.Root, kind string, ref ObjectRef, dst io.Writer, co
 		return err
 	}
 	defer func() {
-		if confirmStoredBytes != nil && err == nil {
+		if confirm && err == nil {
 			err = syncConfirmedFile(file)
 		}
 		closeErr := file.Close()
-		if confirmStoredBytes != nil {
+		if storedBytes != nil {
 			err = errors.Join(err, closeErr)
 		}
 	}()
@@ -289,11 +288,11 @@ func (s *Store) read(dir *os.Root, kind string, ref ObjectRef, dst io.Writer, co
 	if !os.SameFile(info, held) {
 		return fmt.Errorf("%w: object changed during open", ErrIntegrity)
 	}
-	if confirmStoredBytes != nil {
-		if held.Size() > *confirmStoredBytes {
+	if storedBytes != nil {
+		if held.Size() > *storedBytes {
 			return fmt.Errorf("%w: confirmation stored byte limit exceeded", ErrInvalid)
 		}
-		*confirmStoredBytes -= held.Size()
+		*storedBytes -= held.Size()
 	}
 	// A ByteReader prevents zlib from consuming bytes after the stream.
 	buffered := bufio.NewReader(file)
@@ -303,7 +302,7 @@ func (s *Store) read(dir *os.Root, kind string, ref ObjectRef, dst io.Writer, co
 	}
 	defer func() {
 		closeErr := compressed.Close()
-		if confirmStoredBytes != nil {
+		if storedBytes != nil {
 			err = errors.Join(err, closeErr)
 		}
 	}()
