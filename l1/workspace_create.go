@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -566,8 +567,8 @@ func (request workspaceCreateRequest) hash() (string, error) {
 // createEmpty creates one Workspace whose first version is the empty tree, or
 // returns the original result if the owner already used this key for the same
 // request. The files are durable before any row names them, and the Workspace,
-// version (including its verified-empty reference marker), head at revision 1
-// and receipt commit together.
+// version (including its verified-empty reference marker on the new schema),
+// head at revision 1 and receipt commit together.
 //
 // Files are prepared without holding SQLite's write lock. The fresh random ID
 // and the exclusive directory make this call their only owner (see
@@ -636,15 +637,31 @@ func (r *workspaceRoot) publishWorkspace(ctx context.Context, request workspaceC
 		return workspaceCreation{}, false, internalError(err, "encode Workspace creation receipt")
 	}
 	now := write.at.UnixNano()
+	// Inspect the schema in the publishing transaction before inserting any
+	// rows. The old version layout supports creation but cannot record verified
+	// completeness. Any insert error still aborts the whole transaction.
+	columns, err := sqliteTableColumns(write.ctx, write.tx, "workspace_versions")
+	if err != nil {
+		return workspaceCreation{}, false, internalError(err, "inspect Workspace version schema")
+	}
+	versionStatement := `INSERT INTO workspace_versions(workspace_id, version_id, tree_oid, tree_sha256, tree_bytes, writer, created_ns, verified_empty_root_binding)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?)`
+	versionArguments := []any{creation.WorkspaceID, creation.VersionID, tree.OID, tree.SHA256, tree.Size, creation.Owner, now, binding}
+	if !slices.Contains(columns, "verified_empty_root_binding") {
+		if !slices.Equal(columns, []string{"workspace_id", "version_id", "parent_version_id", "tree_oid", "tree_sha256", "tree_bytes", "writer", "created_ns"}) {
+			return workspaceCreation{}, false, internalError(fmt.Errorf("unexpected Workspace version columns: %v", columns), "inspect Workspace version schema")
+		}
+		versionStatement = `INSERT INTO workspace_versions(workspace_id, version_id, tree_oid, tree_sha256, tree_bytes, writer, created_ns)
+			VALUES(?, ?, ?, ?, ?, ?, ?)`
+		versionArguments = versionArguments[:len(versionArguments)-1]
+	}
 	for _, insert := range []struct {
 		record, statement string
 		arguments         []any
 	}{
 		{"Workspace", `INSERT INTO workspaces(workspace_id, owner, name, object_format, created_ns) VALUES(?, ?, ?, ?, ?)`,
 			[]any{creation.WorkspaceID, creation.Owner, creation.Name, string(creation.ObjectFormat), now}},
-		{"first Workspace version", `INSERT INTO workspace_versions(workspace_id, version_id, tree_oid, tree_sha256, tree_bytes, writer, created_ns, verified_empty_root_binding)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
-			[]any{creation.WorkspaceID, creation.VersionID, tree.OID, tree.SHA256, tree.Size, creation.Owner, now, binding}},
+		{"first Workspace version", versionStatement, versionArguments},
 		{"Workspace head", `INSERT INTO workspace_refs(workspace_id, name, version_id, revision, updated_ns) VALUES(?, ?, ?, ?, ?)`,
 			[]any{creation.WorkspaceID, workspaceHeadRef, creation.VersionID, creation.HeadRevision, now}},
 		{"Workspace creation receipt", `INSERT INTO workspace_create_receipts(owner, idempotency_key, request_hash, result_json, created_ns)

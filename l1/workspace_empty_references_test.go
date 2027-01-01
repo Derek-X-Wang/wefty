@@ -1,11 +1,77 @@
 package l1
 
 import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Derek-X-Wang/wefty/contract"
 	"github.com/Derek-X-Wang/wefty/l1/internal/workspaceblob"
 )
+
+func TestWorkspaceVerifiedEmptyReferencesLegacySchema(t *testing.T) {
+	store, err := openTestStore(t, filepath.Join(t.TempDir(), "l1.sqlite"), StoreOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	// Install the actual pre-marker schema directly in a synthetic Store.
+	const marker = "  verified_empty_root_binding TEXT CHECK(verified_empty_root_binding IS NULL OR (verified_empty_root_binding<>'' AND tree_bytes=0)),\n"
+	legacySchema := strings.Replace(workspaceSchema, marker, "", 1)
+	if legacySchema == workspaceSchema {
+		t.Fatal("legacy schema fixture did not remove the marker column")
+	}
+	if _, err := store.db.ExecContext(t.Context(), legacySchema); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "workspace-root")
+	root, err := store.openWorkspaceRoot(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	request := workspaceRequest()
+	created, replayed, err := root.createEmpty(t.Context(), request)
+	if err != nil || replayed || created.WorkspaceID == "" || created.VersionID == "" {
+		t.Fatalf("legacy create = %+v, %t, %v", created, replayed, err)
+	}
+	guard, err := root.acquireWorkspaceLifecycleGuard(created.WorkspaceID, workspaceLockShared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+	if got, err := root.readGuardedEmptyReferences(t.Context(), guard, created.WorkspaceID, created.VersionID); err == nil || got != (workspaceEmptyReferenceRecord{}) {
+		t.Fatalf("legacy verified read = %+v, %v", got, err)
+	}
+	if replay, found, err := root.createEmpty(t.Context(), request); err != nil || !found || replay != created {
+		t.Fatalf("legacy replay = %+v, %t, %v; want %+v", replay, found, err, created)
+	}
+	columns, err := sqliteTableColumns(t.Context(), store.db, "workspace_versions")
+	if err != nil || !slices.Equal(columns, []string{"workspace_id", "version_id", "parent_version_id", "tree_oid", "tree_sha256", "tree_bytes", "writer", "created_ns"}) {
+		t.Fatalf("legacy version columns = %v, %v", columns, err)
+	}
+	for _, table := range []string{"workspaces", "workspace_versions", "workspace_refs", "workspace_create_receipts"} {
+		var count int
+		if err := store.db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM "+table).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("legacy %s count = %d, %v", table, count, err)
+		}
+	}
+	var version string
+	var revision int64
+	var tree workspaceblob.Tree
+	if err := store.db.QueryRowContext(t.Context(), `SELECT r.version_id, r.revision, v.tree_oid, v.tree_sha256, v.tree_bytes
+		FROM workspace_refs r JOIN workspace_versions v ON v.workspace_id=r.workspace_id AND v.version_id=r.version_id
+		WHERE r.workspace_id=? AND r.name='head'`, created.WorkspaceID).Scan(&version, &revision, &tree.OID, &tree.SHA256, &tree.Size); err != nil ||
+		version != created.VersionID || revision != 1 || tree != created.Tree {
+		t.Fatalf("legacy head = %s, %d, %+v, %v", version, revision, tree, err)
+	}
+	entries, err := os.ReadDir(filepath.Join(path, "workspaces"))
+	if err != nil || len(entries) != 1 || entries[0].Name() != created.WorkspaceID {
+		t.Fatalf("legacy Workspace directories = %v, %v", entries, err)
+	}
+}
 
 func TestWorkspaceVerifiedEmptyReferencesAfterReopen(t *testing.T) {
 	f := newWorkspaceFixture(t)
