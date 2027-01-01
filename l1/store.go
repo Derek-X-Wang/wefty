@@ -42,9 +42,6 @@ const (
 	// legal event can be larger after base64 encoding; allow it on its own.
 	logPageTargetBytes   = 2 << 20
 	logPageEnvelopeBytes = 1024
-	// MaxLogPageResponseBytes accommodates a singleton with the maximum
-	// raw event size, its base64 expansion and the page metadata.
-	MaxLogPageResponseBytes = 6 << 20
 	// MaxResultUploadBodyBytes bounds the request body of a result upload. It
 	// leaves room for the base64 expansion of a document at
 	// contract.MaxUploadedResultBytes plus the small envelope around it; the

@@ -19,6 +19,10 @@ import (
 	"github.com/Derek-X-Wang/wefty/l1"
 )
 
+// maxLogPageResponseBytes accommodates a singleton with the maximum
+// raw event size, its base64 expansion and the page metadata.
+const maxLogPageResponseBytes = 6 << 20
+
 // JobClient is the submission and job-read dependency of the ledger reconciler.
 // Only classified L1 submission answers can express a work refusal. Every
 // other submission error, including errors from alternate clients without
@@ -282,7 +286,7 @@ func (c *L1Client) do(ctx context.Context, method, path string, body any, target
 	// event may need up to 4 MiB raw plus base64 and envelope overhead.
 	// Only successful log responses need the larger, bounded allowance.
 	if _, logs := target.(*l1.LogPage); logs && !redirected && response.StatusCode == http.StatusOK {
-		responseLimit = l1.MaxLogPageResponseBytes
+		responseLimit = maxLogPageResponseBytes
 	}
 	responseBody, err := io.ReadAll(io.LimitReader(response.Body, int64(responseLimit)+1))
 	if err != nil {
