@@ -30,8 +30,7 @@ type inputCapturePage struct {
 	open     int // live connections to the backend
 	views    int
 	captures []inputCaptureObservation
-	// cancelNext fails the next Sleep, after the first T capture in the
-	// "t-cleanup-cancel" scenario.
+	// cancelNext fails the next Sleep at the selected synthetic failure phase.
 	cancelNext bool
 }
 
@@ -47,7 +46,7 @@ func (p *inputCapturePage) sleep(_ context.Context, d time.Duration) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.cancelNext {
-		return context.Canceled // The probe was cancelled during T's cleanup.
+		return context.Canceled
 	}
 	p.tick = p.tick.Add(d)
 	return nil
@@ -62,6 +61,10 @@ func (p *inputCapturePage) key(key uint32) {
 		p.trial++
 		p.greenAt = time.Time{}
 	case 'a':
+		if p.scenario == "b-observer-cancel" {
+			p.cancelNext = true
+			return
+		}
 		p.greenAt = p.tick
 	case 'd':
 		p.keyAt = p.tick
@@ -149,6 +152,7 @@ func TestInputCaptureProbeTrialsAndSummary(t *testing.T) {
 		// read consumes it, the next one sees green. The capture is still stale.
 		{"c-leftover-stale", "input-capture trials: C current=0/6 stale=6/6 inconclusive=0/6; B (fresh view) stale=0/6; T returned=3/3 inconclusive=0/3 red=3 green=0 max_ms=0", 6, 6, StatusFail, false, 15},
 		{"b-stale", "input-capture trials: C current=6/6 stale=0/6 inconclusive=0/6; B (fresh view) stale=6/6; T returned=3/3 inconclusive=0/3 red=3 green=0 max_ms=0", 0, 6, StatusPass, false, 15},
+		{"b-observer-cancel", "input-capture trials: C current=1/6 stale=0/6 inconclusive=0/6; B (fresh view) stale=0/6; T returned=0/3 inconclusive=0/3 red=0 green=0 max_ms=0", 0, 1, StatusFail, true, 2},
 		{"inconclusive", "input-capture trials: C current=0/6 stale=0/6 inconclusive=6/6; B (fresh view) stale=0/6; T returned=3/3 inconclusive=0/3 red=3 green=0 max_ms=0", 0, 0, StatusNotRun, false, 15},
 		{"t-error", "input-capture trials: C current=2/6 stale=0/6 inconclusive=0/6; B (fresh view) stale=0/6; T returned=0/3 inconclusive=0/3 red=0 green=0 max_ms=0", 0, 2, StatusFail, true, 5},
 		{"t-no-timeout", "input-capture trials: C current=6/6 stale=0/6 inconclusive=0/6; B (fresh view) stale=0/6; T returned=0/3 inconclusive=3/3 red=0 green=0 max_ms=0", 0, 6, StatusNotRun, false, 15},
@@ -204,6 +208,22 @@ func TestInputCaptureProbeTrialsAndSummary(t *testing.T) {
 					var trial InputCaptureTrial
 					if err := json.Unmarshal([]byte(payload), &trial); err != nil || trial.Index != logged+1 {
 						t.Errorf("trial line %q: %v", line, err)
+					} else if trial.Kind == "B" {
+						want := InputCaptureBaselinePhases{
+							InputWrite:          "completed",
+							PageAcknowledgement: "unknown",
+							ExpectedGreenFrame:  "observed",
+							FreshViewCapture:    "completed",
+						}
+						if tc.scenario == "b-observer-cancel" {
+							want.ExpectedGreenFrame = "observing"
+							want.FreshViewCapture = "not_reached"
+						}
+						if trial.BaselinePhases == nil || *trial.BaselinePhases != want {
+							t.Errorf("B trial phases = %+v, want %+v", trial.BaselinePhases, want)
+						}
+					} else if trial.BaselinePhases != nil {
+						t.Errorf("non-B trial recorded baseline phases: %+v", trial)
 					}
 					logged++
 				}
@@ -225,6 +245,8 @@ func TestInputCaptureProbeTrialsAndSummary(t *testing.T) {
 			// A T trial without a timeout has nothing to drain.
 			wantCaptures, wantViews := 6+result.ReturnedTimeoutCaptures(), 6
 			switch tc.scenario {
+			case "b-observer-cancel":
+				wantCaptures, wantViews = 1, 0 // C, then B's control observation fails.
 			case "t-error":
 				wantCaptures, wantViews = 2, 2 // C,B,B,C, then T's capture fails.
 			case "t-cleanup-cancel":

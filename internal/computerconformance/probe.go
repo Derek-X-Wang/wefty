@@ -449,6 +449,18 @@ type InputCaptureTrial struct {
 	ControlGreenMS    int64  `json:"control_green_ms,omitempty"`
 	FirstRequestMS    int64  `json:"first_request_ms,omitempty"`
 	Error             string `json:"error,omitempty"`
+
+	BaselinePhases *InputCaptureBaselinePhases `json:"baseline_phases,omitempty"`
+}
+
+// InputCaptureBaselinePhases records the B trial's existing measurement
+// milestones. A successful key write or green frame does not independently
+// acknowledge the page's input handler.
+type InputCaptureBaselinePhases struct {
+	InputWrite          string `json:"input_write"`
+	PageAcknowledgement string `json:"page_acknowledgement"`
+	ExpectedGreenFrame  string `json:"expected_green_frame"`
+	FreshViewCapture    string `json:"fresh_view_capture"`
 }
 
 type InputCaptureExperiment struct {
@@ -658,31 +670,45 @@ func measureInputCaptureTrial(ctx context.Context, options InputCaptureProbeOpti
 		return nil
 	}
 	if kind == "B" {
+		phases := &InputCaptureBaselinePhases{
+			InputWrite:          "not_reached",
+			PageAcknowledgement: "unknown",
+			ExpectedGreenFrame:  "not_reached",
+			FreshViewCapture:    "not_reached",
+		}
+		trial.BaselinePhases = phases
 		defer closeControl()
 		if err := options.Sleep(ctx, inputCaptureSeparate); err != nil {
 			return trial, err
 		}
 		tapped := options.Now()
+		phases.InputWrite = "started"
 		if err := tapProbeKey(control, 'a'); err != nil {
 			return trial, err
 		}
+		phases.InputWrite = "completed"
+		phases.ExpectedGreenFrame = "observing"
 		if _, err := waitProbeColour(ctx, options, control, color.RGBA{G: 255, A: 255}); err != nil {
 			return trial, err
 		}
+		phases.ExpectedGreenFrame = "observed"
 		trial.ControlGreenMS = options.Now().Sub(tapped).Milliseconds()
 		if err := options.Sleep(ctx, inputCaptureSettle); err != nil {
 			return trial, err
 		}
+		phases.FreshViewCapture = "opening"
 		view, closeView, err := options.Open(ctx, "view")
 		if err != nil {
 			return trial, err
 		}
 		defer closeView()
 		trial.FirstRequestMS = options.Now().Sub(tapped).Milliseconds()
+		phases.FreshViewCapture = "reading"
 		frame, err := view.Frame() // The only view request in this trial; never retry it.
 		if err != nil {
 			return trial, err
 		}
+		phases.FreshViewCapture = "completed"
 		trial.Capture, trial.Pixels = probeColourName(frame), probeFrameSamples(frame)
 		trial.Result = "stale"
 		if trial.Capture == "green" {
