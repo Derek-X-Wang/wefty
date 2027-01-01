@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Derek-X-Wang/wefty/contract"
+	"github.com/Derek-X-Wang/wefty/fabric"
 )
 
 type sleepTestClock struct {
@@ -285,26 +286,125 @@ func TestLeaseSleepBoundSeatSurvives(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	claim := reviewLiveSeat(t, f, 81)
-	c.advance(0, 5*time.Minute)
-	// This agent read proves both token authority and the wanted Seat list
-	// remain usable before any writer has persisted the gap.
-	auth := ComputerSeatAttemptRequest{NodeID: f.node.NodeID, BootSessionID: f.node.BootSessionID, FencingToken: claim.Lease.FencingToken}
-	list, err := f.store.GetComputerSeatListForAttempt(t.Context(), "fabric-computer-node", f.computer.ComputerID, claim.Job.JobID, claim.Lease.AttemptID, auth)
-	if err != nil || len(list.Seats) != 1 {
-		t.Fatalf("list=%+v err=%v", list, err)
-	}
-	result, err := f.store.Reconcile(t.Context())
-	if err != nil || result.ExpiredAttempts != 0 || result.DeadNodes != 0 {
-		t.Fatalf("wake=%+v err=%v", result, err)
-	}
-	seat, err := f.store.GetSeatRequest(t.Context(), fmt.Sprintf("seat_%032x", 81))
-	if err != nil || seat.State != SeatLive {
-		t.Fatalf("seat=%+v err=%v", seat, err)
-	}
-	if _, err := f.store.RenewLease(t.Context(), "fabric-computer-node", claim.Job.JobID, claim.Lease.AttemptID, claim.Lease.FencingToken); err != nil {
+	id := fmt.Sprintf("seat_%032x", 81)
+	if _, err := f.store.CreateSeatCall(t.Context(), "cli", SeatCallInput{SeatID: id, NodeID: f.node.NodeID, Harness: "test", Folder: "/workspace", Form: "any", Network: "none"}); err != nil {
 		t.Fatal(err)
 	}
+	claim := reviewLiveSeat(t, f, 81)
+	started := c.Now()
+	owner := fabric.Identity{FabricID: "test-fabric", UserID: "owner", DeviceID: "owner-device"}
+	challenge, err := f.store.InitiateAdminBootstrap(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.BootstrapAdmin(t.Context(), owner, challenge.Nonce); err != nil {
+		t.Fatal(err)
+	}
+	ready, endpoint := true, "ws://seat-node:80/websockify"
+	if _, err := f.store.SetAttemptPublication(t.Context(), "fabric-computer-node", claim.Job.JobID, claim.Lease.AttemptID, PublicationRequest{FencingToken: claim.Lease.FencingToken, Ready: &ready, DisplayEndpoint: &endpoint}); err != nil {
+		t.Fatal(err)
+	}
+	renew := func() {
+		t.Helper()
+		if _, err := f.store.RenewLease(t.Context(), "fabric-computer-node", claim.Job.JobID, claim.Lease.AttemptID, claim.Lease.FencingToken); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.store.HeartbeatNode(t.Context(), "fabric-computer-node", f.node.NodeID, f.node.BootSessionID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	advanceAwake := func(until time.Duration) {
+		t.Helper()
+		for remaining := until - c.Now().Sub(started); remaining > 0; {
+			step := min(remaining, 10*time.Second)
+			c.advance(step, 0)
+			renew()
+			remaining -= step
+		}
+	}
+	reconcile := func() {
+		t.Helper()
+		result, err := f.store.Reconcile(t.Context())
+		if err != nil || result.ExpiredAttempts != 0 || result.DeadNodes != 0 || result.StaleNodes != 0 {
+			t.Fatalf("elapsed=%v reconcile=%+v err=%v", c.Now().Sub(started), result, err)
+		}
+	}
+	auth := ComputerSeatAttemptRequest{NodeID: f.node.NodeID, BootSessionID: f.node.BootSessionID, FencingToken: claim.Lease.FencingToken}
+	pollLive := func() {
+		t.Helper()
+		list, err := f.store.GetComputerSeatListForAttempt(t.Context(), "fabric-computer-node", f.computer.ComputerID, claim.Job.JobID, claim.Lease.AttemptID, auth)
+		if err != nil || len(list.Seats) != 1 || list.Seats[0].SeatID != id {
+			t.Fatalf("list=%+v err=%v", list, err)
+		}
+		seat, err := f.store.GetSeatRequest(t.Context(), id)
+		if err != nil || seat.State != SeatLive || seat.ComputerID != f.computer.ComputerID {
+			t.Fatalf("seat=%+v err=%v", seat, err)
+		}
+		attempts, err := f.store.ListJobAttempts(t.Context(), claim.Job.JobID)
+		if err != nil || len(attempts) != 1 || attempts[0].AttemptID != claim.Lease.AttemptID || attempts[0].State != contract.AttemptRunning || !attempts[0].LeaseLive {
+			t.Fatalf("attempts=%+v err=%v", attempts, err)
+		}
+		if _, err := f.store.GetSeatViewerTarget(t.Context(), owner, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkEvents := func(wantWarning, wantEnd bool) {
+		t.Helper()
+		page, err := f.store.GetSeatLogs(t.Context(), "cli", id, "", "", 100)
+		if err != nil || page.Ended != wantEnd {
+			t.Fatalf("log=%+v err=%v", page, err)
+		}
+		warned, ended := false, false
+		for _, event := range page.Events {
+			switch event.Kind {
+			case SeatEventEndsSoon:
+				if warned || ended || !event.OccurredAt.Equal(started.Add(25*time.Minute)) {
+					t.Fatalf("unexpected warning: %+v", event)
+				}
+				warned = true
+			case SeatEventEnded:
+				if !warned || ended || event.Reason != "expired" || !event.OccurredAt.Equal(started.Add(30*time.Minute)) {
+					t.Fatalf("unexpected end: %+v", event)
+				}
+				ended = true
+			}
+		}
+		if warned != wantWarning || ended != wantEnd {
+			t.Fatalf("warning=%v ended=%v, want %v/%v", warned, ended, wantWarning, wantEnd)
+		}
+	}
+
+	advanceAwake(24 * time.Minute)
+	reconcile()
+	pollLive()
+	checkEvents(false, false)
+	// Sleep exceeds the Attempt lease, but leaves time to observe the idle warning.
+	c.advance(0, 31*time.Second)
+	// Reads must still recognize the original authority before persisting the gap.
+	pollLive()
+	reconcile()
+	renew()
+	pollLive()
+	checkEvents(false, false)
+
+	advanceAwake(25*time.Minute - time.Second)
+	reconcile()
+	checkEvents(false, false)
+	advanceAwake(25 * time.Minute)
+	reconcile()
+	pollLive()
+	checkEvents(true, false)
+	advanceAwake(30*time.Minute - time.Second)
+	reconcile()
+	pollLive()
+	checkEvents(true, false)
+	advanceAwake(30 * time.Minute)
+	reconcile()
+	seat, err := f.store.GetSeatRequest(t.Context(), id)
+	if err != nil || seat.State != SeatEnding || seat.Reason != "expired" {
+		t.Fatalf("expired=%+v err=%v", seat, err)
+	}
+	checkEvents(true, true)
 }
 
 func TestLeaseSleepAwakeDelayIsNotSleep(t *testing.T) {
