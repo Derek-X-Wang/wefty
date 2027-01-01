@@ -67,6 +67,13 @@ func (f *workspaceFixture) check(t *testing.T, published, directories int) {
 			t.Errorf("%s has %d rows, want %d", table, count, published)
 		}
 	}
+	var complete int
+	if err := f.store.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM workspace_versions WHERE verified_empty_root_binding=?`, f.root.binding).Scan(&complete); err != nil {
+		t.Fatal(err)
+	}
+	if complete != published {
+		t.Errorf("verified-empty versions = %d, want %d", complete, published)
+	}
 	entries, err := os.ReadDir(filepath.Join(f.path, "workspaces"))
 	if err != nil {
 		t.Fatal(err)
