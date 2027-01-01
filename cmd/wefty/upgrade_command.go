@@ -30,6 +30,7 @@ import (
 	"github.com/Derek-X-Wang/wefty/internal/fabricconfig"
 	"github.com/Derek-X-Wang/wefty/internal/hostboot"
 	"github.com/Derek-X-Wang/wefty/internal/launchagent"
+	"github.com/Derek-X-Wang/wefty/internal/releaseverify"
 	"github.com/Derek-X-Wang/wefty/internal/upgradecompat"
 	"github.com/Derek-X-Wang/wefty/internal/upgradestate"
 	"github.com/Derek-X-Wang/wefty/l1"
@@ -73,18 +74,23 @@ type upgradeHost struct {
 	remote     string
 	// pin is the operator's --commit: a full lowercase commit that the fetched
 	// main must contain. Empty means build the fetched main.
-	pin              string
-	build            func(context.Context, string, string, string, string) error
-	command          func(context.Context, string, []string, string, ...string) ([]byte, error)
-	observe          func(context.Context, connprofile.Profile) (l1.Node, error)
-	setClaims        func(context.Context, connprofile.Profile, l1.NodeIntentRequest) (l1.Node, error)
-	readNode         func(context.Context, connprofile.Profile) (l1.Node, error)
-	readJob          func(context.Context, connprofile.Profile, string) (l1.Job, error)
-	restartService   func(context.Context, connprofile.Profile, string, string) (l1.Job, error)
-	recoverService   func(context.Context, connprofile.Profile, string, l1.ServiceRestartRequest) (l1.Job, error)
-	interruptAttempt func(context.Context, connprofile.Profile, string, l1.InterruptRestartableAttemptRequest) (l1.Job, error)
-	now              func() time.Time
-	wait             func(context.Context, time.Duration) error
+	pin string
+	// stageReleaseCheck and removeCheckScratch are internal test seams for isolated
+	// read-only --check-release tests; production always uses releaseverify.DefaultClient()
+	// and os.RemoveAll.
+	stageReleaseCheck  func(context.Context, releaseverify.StageRequest) (releaseverify.StagedRelease, error)
+	removeCheckScratch func(string) error
+	build              func(context.Context, string, string, string, string) error
+	command            func(context.Context, string, []string, string, ...string) ([]byte, error)
+	observe            func(context.Context, connprofile.Profile) (l1.Node, error)
+	setClaims          func(context.Context, connprofile.Profile, l1.NodeIntentRequest) (l1.Node, error)
+	readNode           func(context.Context, connprofile.Profile) (l1.Node, error)
+	readJob            func(context.Context, connprofile.Profile, string) (l1.Job, error)
+	restartService     func(context.Context, connprofile.Profile, string, string) (l1.Job, error)
+	recoverService     func(context.Context, connprofile.Profile, string, l1.ServiceRestartRequest) (l1.Job, error)
+	interruptAttempt   func(context.Context, connprofile.Profile, string, l1.InterruptRestartableAttemptRequest) (l1.Job, error)
+	now                func() time.Time
+	wait               func(context.Context, time.Duration) error
 }
 
 type upgradeDrainCounts struct {
@@ -117,17 +123,48 @@ func executeUpgrade(ctx context.Context, options globalOptions, args []string, s
 	yes := flags.Bool("yes", false, "replace the node agent even when work is running; one-shot attempts end")
 	drainTimeout := flags.Duration("drain-timeout", upgradeDrainTimeout, "wait at most this long for one-shot attempts to finish")
 	pin := flags.String("commit", "", "install exactly this full commit; refuse unless the fetched main contains it")
+	checkRelease := flags.Bool("check-release", false, "verify and preflight a signed GitHub Release read-only without modifying the installation")
+	releaseVersion := flags.String("version", "", "signed release tag to verify with --check-release (e.g. v0.2.0)")
 	if err := parseCommandFlags(flags, args, false); err != nil {
 		return flagUsageError(err)
 	}
 	if flags.NArg() != 0 {
-		return usageError("usage: wefty upgrade [--rolling] [--yes] [--drain-timeout DURATION] [--commit SHA]")
+		return usageError("usage: wefty upgrade [--rolling] [--yes] [--drain-timeout DURATION] [--commit SHA] | --check-release [--version TAG]")
 	}
 	if *drainTimeout < upgradeDrainMinimum {
 		return usageError("--drain-timeout must be at least 10s")
 	}
 	pinned := false
-	flags.Visit(func(f *flag.Flag) { pinned = pinned || f.Name == "commit" })
+	versionSet := false
+	drainSet := false
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "commit":
+			pinned = true
+		case "version":
+			versionSet = true
+		case "drain-timeout":
+			drainSet = true
+		}
+	})
+	if versionSet && !*checkRelease {
+		return usageError("--version is only supported with read-only --check-release (signed release apply is not wired yet)")
+	}
+	if *checkRelease {
+		if pinned || *rolling || *yes || drainSet {
+			return usageError("--check-release is read-only and cannot be combined with --commit, --rolling, --yes, or --drain-timeout")
+		}
+		if versionSet {
+			if _, _, err := releaseverify.ParseReleaseTag(*releaseVersion); err != nil {
+				return usageError(fmt.Sprintf("--version %q is not a valid release tag: %v", *releaseVersion, err))
+			}
+		}
+		host, err := realSetupHost()
+		if err != nil {
+			return err
+		}
+		return executeReleaseCheckWithHost(ctx, host, *releaseVersion, options, stdout)
+	}
 	if pinned && !fullCommit(*pin) {
 		return usageError("--commit must be a full 40- or 64-character lowercase hex commit")
 	}
