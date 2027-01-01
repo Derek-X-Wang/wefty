@@ -118,6 +118,17 @@ func TestConfirmTreeSharedAndBounded(t *testing.T) {
 				directories[n-2] != filepath.Join(path, "objects") || directories[n-1] != path {
 				t.Fatalf("directory syncs = %v", directories)
 			}
+			// The read-only walk uses the exact same distinct-object budgets,
+			// but it must neither sync nor accept unrelated recorded references.
+			syncConfirmedFile = func(*os.File) error { return errors.New("unexpected file sync") }
+			syncConfirmedDir = func(*os.Root) error { return errors.New("unexpected directory sync") }
+			if err := s.CheckCompleteTreeReferences(root, refs, limits); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("complete check with extraneous reference: %v", err)
+			}
+			delete(refs, "unrelated")
+			if err := s.CheckCompleteTreeReferences(root, refs, limits); err != nil {
+				t.Fatalf("complete read-only check at exact limits: %v", err)
+			}
 			syncConfirmedFile, syncConfirmedDir = fileSync, dirSync
 			for _, limit := range []struct {
 				name   string
@@ -139,6 +150,9 @@ func TestConfirmTreeSharedAndBounded(t *testing.T) {
 				if err := s.ConfirmTree(root, refs, short); !errors.Is(err, ErrInvalid) {
 					t.Errorf("%s limit: %v", limit.name, err)
 				}
+				if err := s.CheckCompleteTreeReferences(root, refs, short); !errors.Is(err, ErrInvalid) {
+					t.Errorf("complete check %s limit: %v", limit.name, err)
+				}
 			}
 		})
 	}
@@ -150,6 +164,9 @@ func TestConfirmTreeInvalidReachableObjects(t *testing.T) {
 		t.Helper()
 		if err := s.ConfirmTree(root, refs, limits); !errors.Is(err, want) {
 			t.Fatalf("ConfirmTree = %v, want %v", err, want)
+		}
+		if err := s.CheckCompleteTreeReferences(root, refs, limits); !errors.Is(err, want) {
+			t.Fatalf("CheckCompleteTreeReferences = %v, want %v", err, want)
 		}
 	}
 	delete(refs, blob.OID)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -67,6 +68,9 @@ func TestWorkspaceNonemptyReferencesAfterReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer guard.Close()
+	if err := root.prepareGuardedVersionIntegrity(t.Context(), guard, workspaceID, versionID); err != nil {
+		t.Fatalf("older version integrity: %v", err)
+	}
 	for _, file := range []struct{ name, want string }{{"alpha.txt", firstBody}, {"beta.bin", secondBody}} {
 		body, err := root.readGuardedVersionFile(t.Context(), guard, workspaceID, versionID, []string{file.name})
 		if err != nil || !bytes.Equal(body, []byte(file.want)) {
@@ -75,6 +79,9 @@ func TestWorkspaceNonemptyReferencesAfterReopen(t *testing.T) {
 	}
 	refuse := func() {
 		t.Helper()
+		if err := root.prepareGuardedVersionIntegrity(t.Context(), guard, workspaceID, versionID); err == nil {
+			t.Fatal("unverified exact version passed integrity preparation")
+		}
 		if body, err := root.readGuardedVersionFile(t.Context(), guard, workspaceID, versionID, []string{"alpha.txt"}); err == nil || body != nil {
 			t.Fatalf("unverified exact version read = %q, %v", body, err)
 		}
@@ -173,6 +180,12 @@ func TestWorkspaceNonemptyReferencesLegacyPublication(t *testing.T) {
 	if _, err := root.readGuardedEmptyReferences(t.Context(), guard, created.WorkspaceID, created.VersionID); err != nil {
 		t.Fatal(err)
 	}
+	if err := root.prepareGuardedVersionIntegrity(t.Context(), guard, created.WorkspaceID, created.VersionID); err != nil {
+		t.Fatalf("legacy verified empty integrity: %v", err)
+	}
+	if err := root.prepareGuardedVersionIntegrity(t.Context(), guard, created.WorkspaceID, first.VersionID); err == nil {
+		t.Fatal("legacy nonempty version passed integrity without a reference record")
+	}
 	columns, err := sqliteTableColumns(t.Context(), store.db, "workspace_versions")
 	if err != nil || len(columns) != 9 || columns[8] != "verified_empty_root_binding" {
 		t.Fatalf("legacy schema = %v, %v", columns, err)
@@ -220,7 +233,7 @@ func TestWorkspaceNonemptyReferencesUncertainCommit(t *testing.T) {
 // that request or establishing a new keyed request format.
 func TestWorkspaceNestedReferenceRecordAfterReopen(t *testing.T) {
 	const directBody, nestedBody = "direct", "inside\x00directory"
-	database, path := func() (string, string) {
+	database, path, workspaceID, versionID, headID := func() (string, string, string, string, string) {
 		f, created, guard, request := newWorkspacePublicationFixture(t)
 		use, err := guard.beginUse(f.root, created.WorkspaceID, false, true)
 		if err != nil {
@@ -251,7 +264,9 @@ func TestWorkspaceNestedReferenceRecordAfterReopen(t *testing.T) {
 		refs[created.Tree.OID] = workspaceblob.ObjectRef(created.Tree)
 		tree, err := files.PutTree([]workspaceblob.TreeEntry{
 			{Name: "direct", Mode: workspaceblob.File, OID: direct.OID},
+			{Name: "direct-alias", Mode: workspaceblob.File, OID: direct.OID},
 			{Name: "sub", Mode: workspaceblob.Directory, OID: subtree.OID},
+			{Name: "sub-alias", Mode: workspaceblob.Directory, OID: subtree.OID},
 		}, refs)
 		if err != nil {
 			t.Fatal(err)
@@ -279,13 +294,16 @@ func TestWorkspaceNestedReferenceRecordAfterReopen(t *testing.T) {
 		request.ExpectedHeadRevision = 2
 		request.IdempotencyKey = "flat-head"
 		request.Files = []workspaceStagedFile{{Name: "direct", Mode: workspaceblob.File, Body: []byte("newer")}}
-		if _, err := f.root.publishGuardedVersion(t.Context(), guard, request); err != nil {
-			t.Fatal(err)
+		later, err := f.root.publishGuardedVersion(t.Context(), guard, request)
+		if err != nil || later.ParentVersionID != published.VersionID || later.VersionID == published.VersionID || later.HeadRevision != 3 {
+			t.Fatalf("later publication = %+v, %v", later, err)
 		}
 		if err := errors.Join(guard.Close(), f.root.Close(), f.store.Close()); err != nil {
 			t.Fatal(err)
 		}
-		return f.database, f.path
+		// Only exact version identities cross the reopen boundary. The reader
+		// must recover every trusted reference from committed metadata.
+		return f.database, f.path, created.WorkspaceID, published.VersionID, later.VersionID
 	}()
 	store, err := openTestStore(t, database, StoreOptions{})
 	if err != nil {
@@ -297,12 +315,6 @@ func TestWorkspaceNestedReferenceRecordAfterReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	var workspaceID, versionID string
-	if err := store.db.QueryRowContext(t.Context(), `SELECT v.workspace_id, v.parent_version_id
-		FROM workspace_refs h JOIN workspace_versions v ON h.workspace_id=v.workspace_id AND h.version_id=v.version_id
-		WHERE h.name='head' AND h.revision=3`).Scan(&workspaceID, &versionID); err != nil {
-		t.Fatal(err)
-	}
 	guard, err := root.acquireWorkspaceLifecycleGuard(workspaceID, workspaceLockShared)
 	if err != nil {
 		t.Fatal(err)
@@ -316,6 +328,81 @@ func TestWorkspaceNestedReferenceRecordAfterReopen(t *testing.T) {
 		if err != nil || !bytes.Equal(body, []byte(file.want)) {
 			t.Fatalf("nested version read %v = %q, %v", file.components, body, err)
 		}
+	}
+	if err := guard.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Each preparation pins the existing lifecycle guard only for its read.
+	// Closing the caller-owned guard must permit exclusive acquisition even
+	// after a failed walk. No readiness value or content leaves the operation.
+	prepare := func(selectedVersion string) error {
+		t.Helper()
+		guard, err := root.acquireWorkspaceLifecycleGuard(workspaceID, workspaceLockShared)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prepared := root.prepareGuardedVersionIntegrity(t.Context(), guard, workspaceID, selectedVersion)
+		if err := guard.Close(); err != nil {
+			t.Fatal(err)
+		}
+		exclusive, err := root.acquireWorkspaceLifecycleGuard(workspaceID, workspaceLockExclusive)
+		if err != nil {
+			t.Fatalf("preparation retained storage protection: %v", err)
+		}
+		if err := exclusive.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return prepared
+	}
+	if err := prepare(versionID); err != nil {
+		t.Fatalf("older nested version integrity: %v", err)
+	}
+	if err := prepare(""); err == nil {
+		t.Fatal("missing selection passed integrity")
+	}
+	if err := prepare("missing-version"); err == nil {
+		t.Fatal("absent version passed integrity")
+	}
+	if err := root.prepareGuardedVersionIntegrity(t.Context(), guard, workspaceID, versionID); err == nil {
+		t.Fatal("closed guard passed integrity")
+	}
+	if err := root.prepareGuardedVersionIntegrity(t.Context(), nil, workspaceID, versionID); err == nil {
+		t.Fatal("missing guard passed integrity")
+	}
+
+	// Damage only the nested sibling from the old version. Its full reference
+	// remains committed, and the direct file's guarded point read still works.
+	// The known synthetic digest is used only to locate that fixture object.
+	nested := hashWorkspaceBlob(workspaceblob.SHA256, []byte(nestedBody))
+	nestedPath := filepath.Join(path, "workspaces", workspaceID, "objects", nested.OID[:2], nested.OID[2:])
+	if err := os.Remove(nestedPath); err != nil {
+		t.Fatal(err)
+	}
+	checkDirect := func() {
+		t.Helper()
+		guard, err := root.acquireWorkspaceLifecycleGuard(workspaceID, workspaceLockShared)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer guard.Close()
+		body, err := root.readGuardedVersionFile(t.Context(), guard, workspaceID, versionID, []string{"direct"})
+		if err != nil || string(body) != directBody {
+			t.Fatalf("direct point read after sibling damage: %v", err)
+		}
+	}
+	checkDirect()
+	if err := prepare(versionID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing nested sibling integrity: %v", err)
+	}
+	if err := os.WriteFile(nestedPath, []byte("invalid loose object"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkDirect()
+	if err := prepare(versionID); !errors.Is(err, workspaceblob.ErrIntegrity) {
+		t.Fatalf("invalid nested sibling integrity: %v", err)
+	}
+	if err := prepare(headID); err != nil {
+		t.Fatalf("intact newer version integrity: %v", err)
 	}
 }
 

@@ -46,6 +46,9 @@ func TestWorkspaceVerifiedEmptyReferencesLegacySchema(t *testing.T) {
 	if got, err := root.readGuardedEmptyReferences(t.Context(), guard, created.WorkspaceID, created.VersionID); err == nil || got != (workspaceEmptyReferenceRecord{}) {
 		t.Fatalf("legacy verified read = %+v, %v", got, err)
 	}
+	if err := root.prepareGuardedVersionIntegrity(t.Context(), guard, created.WorkspaceID, created.VersionID); err == nil {
+		t.Fatal("pre-marker empty version passed integrity")
+	}
 	if replay, found, err := root.createEmpty(t.Context(), request); err != nil || !found || replay != created {
 		t.Fatalf("legacy replay = %+v, %t, %v; want %+v", replay, found, err, created)
 	}
@@ -140,9 +143,15 @@ func TestWorkspaceVerifiedEmptyReferencesAfterReopen(t *testing.T) {
 		if got, err := root.readGuardedEmptyReferences(t.Context(), selection.guard, c.WorkspaceID, c.VersionID); err != nil || got != want {
 			t.Fatalf("reopened empty reference record = %+v, %v; want %+v", got, err, want)
 		}
+		if err := root.prepareGuardedVersionIntegrity(t.Context(), selection.guard, c.WorkspaceID, c.VersionID); err != nil {
+			t.Fatalf("verified empty integrity: %v", err)
+		}
 	}
 	refuse := func(guard *workspaceLifecycleGuard, workspaceID, versionID string) {
 		t.Helper()
+		if err := root.prepareGuardedVersionIntegrity(t.Context(), guard, workspaceID, versionID); err == nil {
+			t.Fatal("unverified empty selection passed integrity")
+		}
 		if got, err := root.readGuardedEmptyReferences(t.Context(), guard, workspaceID, versionID); err == nil || got != (workspaceEmptyReferenceRecord{}) {
 			t.Fatalf("unverified selection returned %+v, %v", got, err)
 		}
@@ -152,6 +161,32 @@ func TestWorkspaceVerifiedEmptyReferencesAfterReopen(t *testing.T) {
 	refuse(guard, created.WorkspaceID, "")
 	refuse(otherGuard, created.WorkspaceID, created.VersionID)
 	refuse(nil, created.WorkspaceID, created.VersionID)
+
+	// Only in this isolated fixture, bypass the constraint to simulate a
+	// damaged row containing both proof kinds. Preparation must reject it
+	// without interpreting the nonempty record or accepting the empty marker.
+	func() {
+		conn, err := store.db.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, err := conn.ExecContext(t.Context(), `PRAGMA ignore_check_constraints=ON`); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if _, err := conn.ExecContext(t.Context(), `PRAGMA ignore_check_constraints=OFF`); err != nil {
+				t.Fatal(err)
+			}
+		}()
+		if _, err := conn.ExecContext(t.Context(), `UPDATE workspace_versions SET verified_nonempty_references=zeroblob(1) WHERE version_id=?`, created.VersionID); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	if err := root.prepareGuardedVersionIntegrity(t.Context(), guard, created.WorkspaceID, created.VersionID); err == nil {
+		t.Fatal("mixed empty and nonempty proof passed integrity")
+	}
+	exec(store, `UPDATE workspace_versions SET verified_nonempty_references=NULL WHERE version_id=?`, created.VersionID)
 
 	// A receipt cannot supply completeness, even when it identifies this very
 	// version. A foreign binding also cannot supply it.
