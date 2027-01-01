@@ -360,32 +360,59 @@ func TestComputerRemovalRuntimeReapCoversHistoricalStorageCleanup(t *testing.T) 
 }
 
 func TestComputerRemovalNoRuntimeReceiptRequiresEveryClaimedStorage(t *testing.T) {
-	removal := localRemoval{jobID: "prepared-computer", kind: contract.JobKindOCI, generation: 1, rootInstanceID: "root", cleanupFence: "cleanup"}
-	storage := &workloadrunner.ComputerStorage{ComputerID: "computer", StorageID: "storage", StorageGeneration: 2, DiskBytes: 8 << 30}
-	attempt := workloadrunner.RuntimeResourceManifest{Version: 1, RuntimeKind: contract.JobKindOCI, NodeID: "node", BootSessionID: "boot",
-		JobID: removal.jobID, AttemptID: contract.StorageOnlyRemovalAttemptID(storage.StorageGeneration), FencingToken: removal.cleanupFence,
-		WorkloadClass: contract.JobClassService, RemovalGeneration: "1", StorageOnly: true, ComputerStorage: storage,
-		StoragePreparation: &contract.ComputerStoragePreparationWitness{Kind: contract.ComputerStorageCopyVerifiedKind, ReceiptID: "receipt", NodeID: "node",
-			RootInstanceID: removal.rootInstanceID, JobID: removal.jobID, ComputerID: storage.ComputerID, StorageID: storage.StorageID,
-			StorageGeneration: storage.StorageGeneration, Revision: 1, Fence: "copy", HelperGeneration: 1}}
-	manifest := runtimeRemovalManifest{Version: 1, JobID: removal.jobID, RemovalGeneration: removal.generation,
-		Attempts: []workloadrunner.RuntimeResourceManifest{attempt}}
-	record := runtimeRemovalRecord{removal: removal, manifest: manifest, phase: runtimeRemovalQuarantined,
-		receipt: workloadrunner.ReapReceipt{RuntimeQuiesced: true, Evidence: workloadrunner.ReapEvidenceNoRuntime, BootSessionID: "boot"}}
-	mutated := false
-	controller := &removalController{nodeID: "node", bootSessionID: "boot"}
-	controller.purgeJob = func(context.Context, string) error { mutated = true; return nil }
-	controller.finalizeVolumes = func(context.Context, workloadrunner.ManagedVolumeFinalizationRequest) error {
-		mutated = true
-		return nil
-	}
-	controller.ackRemoval = func(context.Context, localRemoval) error { mutated = true; return nil }
+	for _, tc := range []struct {
+		name    string
+		proven  l1.ComputerStorageGenerationClaim
+		missing l1.ComputerStorageGenerationClaim
+	}{
+		{
+			name:    "historical generation",
+			proven:  l1.ComputerStorageGenerationClaim{ComputerID: "computer", StorageID: "storage", StorageGeneration: 2, DiskBytes: 8 << 30},
+			missing: l1.ComputerStorageGenerationClaim{ComputerID: "computer", StorageID: "storage", StorageGeneration: 1, DiskBytes: 8 << 30},
+		},
+		{
+			name:    "superseded clone destination",
+			proven:  l1.ComputerStorageGenerationClaim{ComputerID: "source-a", StorageID: "storage-a", StorageGeneration: 1, DiskBytes: 8 << 30},
+			missing: l1.ComputerStorageGenerationClaim{ComputerID: "clone-b", StorageID: "storage-b", StorageGeneration: 1, DiskBytes: 8 << 30},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			removal := localRemoval{jobID: "prepared-computer", kind: contract.JobKindOCI, generation: 1, rootInstanceID: "root", cleanupFence: "cleanup"}
+			storage := computerStoragesFromClaims([]l1.ComputerStorageGenerationClaim{tc.proven})[0]
+			attempt := workloadrunner.RuntimeResourceManifest{Version: 1, RuntimeKind: contract.JobKindOCI, NodeID: "node", BootSessionID: "boot",
+				JobID: removal.jobID, AttemptID: contract.StorageOnlyRemovalAttemptID(storage.StorageGeneration), FencingToken: removal.cleanupFence,
+				WorkloadClass: contract.JobClassService, RemovalGeneration: "1", StorageOnly: true, ComputerStorage: storage,
+				StoragePreparation: &contract.ComputerStoragePreparationWitness{Kind: contract.ComputerStorageCopyVerifiedKind, ReceiptID: "receipt", NodeID: "node",
+					RootInstanceID: removal.rootInstanceID, JobID: removal.jobID, ComputerID: storage.ComputerID, StorageID: storage.StorageID,
+					StorageGeneration: storage.StorageGeneration, Revision: 1, Fence: "copy", HelperGeneration: 1}}
+			if err := validateRuntimeResourceManifest(attempt); err != nil {
+				t.Fatalf("invalid frozen Storage proof: %v", err)
+			}
+			manifest := runtimeRemovalManifest{Version: 1, JobID: removal.jobID, RemovalGeneration: removal.generation,
+				Attempts: []workloadrunner.RuntimeResourceManifest{attempt}}
+			receipt, ok := storageOnlyAttemptsReceipt(removal.jobID, "boot", manifest.Attempts)
+			if !ok || receipt.Evidence != workloadrunner.ReapEvidenceNoRuntime {
+				t.Fatalf("Storage-only proof did not establish no runtime: %+v", receipt)
+			}
+			record := runtimeRemovalRecord{removal: removal, manifest: manifest, phase: runtimeRemovalQuarantined, receipt: receipt}
+			storages, err := removalComputerStorages(manifest, []l1.ComputerStorageGenerationClaim{tc.proven, tc.missing})
+			if err != nil || len(storages) != 2 {
+				t.Fatalf("claimed Storage identities = %+v err=%v", storages, err)
+			}
+			purged, finalized, acknowledged := false, false, false
+			controller := &removalController{nodeID: "node", bootSessionID: "boot"}
+			controller.purgeJob = func(context.Context, string) error { purged = true; return nil }
+			controller.finalizeVolumes = func(context.Context, workloadrunner.ManagedVolumeFinalizationRequest) error {
+				finalized = true
+				return nil
+			}
+			controller.ackRemoval = func(context.Context, localRemoval) error { acknowledged = true; return nil }
 
-	err := controller.completeLocalRemoval(t.Context(), removal, &record, []*workloadrunner.ComputerStorage{
-		{ComputerID: "computer", StorageID: "storage", StorageGeneration: 1, DiskBytes: 8 << 30}, storage,
-	})
-	if err == nil || !strings.Contains(err.Error(), "lacks helper inventory") || mutated {
-		t.Fatalf("incomplete no-runtime inventory = err %v mutated=%t", err, mutated)
+			err = controller.completeLocalRemoval(t.Context(), removal, &record, storages)
+			if err == nil || !strings.Contains(err.Error(), "lacks helper inventory") || purged || finalized || acknowledged {
+				t.Fatalf("incomplete no-runtime inventory = err %v purged=%t finalized=%t acknowledged=%t", err, purged, finalized, acknowledged)
+			}
+		})
 	}
 }
 
