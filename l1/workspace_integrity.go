@@ -15,9 +15,32 @@ import (
 // and a bounded, read-only object walk. The caller owns the guard and must close
 // it when preparation ends. No bytes, references or release permit escape this
 // operation; success describes integrity at the time of the protected read.
-// Credential screening and a release decision ordered with current Fabric+User
-// read authority and revocation belong to separate future operations.
-func (r *workspaceRoot) prepareGuardedVersionIntegrity(ctx context.Context, guard *workspaceLifecycleGuard, workspaceID, versionID string) (err error) {
+// Credential screening is a separate prerequisite. A release decision ordered
+// with current Fabric+User read authority and revocation remains future work.
+func (r *workspaceRoot) prepareGuardedVersionIntegrity(ctx context.Context, guard *workspaceLifecycleGuard, workspaceID, versionID string) error {
+	return r.checkGuardedVersionReferences(ctx, guard, workspaceID, versionID, (*workspaceblob.Store).CheckCompleteTreeReferences)
+}
+
+// prepareGuardedVersionScreening is a private refusal prerequisite for manual
+// transfer of one explicit version. The caller must hold the lifecycle guard
+// and independently establish authority for the selection. A nil error means
+// only that the bounded read completed without a recognized indicator or
+// unsupported input. Future release must independently order current
+// Fabric+User authority, exact selection and revocation. Return fixed reasons
+// even for storage/guard errors.
+func (r *workspaceRoot) prepareGuardedVersionScreening(ctx context.Context, guard *workspaceLifecycleGuard, workspaceID, versionID string) error {
+	err := r.checkGuardedVersionReferences(ctx, guard, workspaceID, versionID, (*workspaceblob.Store).ScreenCompleteTreeReferences)
+	if errors.Is(err, workspaceblob.ErrSuspectedCredential) {
+		return workspaceblob.ErrSuspectedCredential
+	}
+	if err != nil {
+		return workspaceblob.ErrScreeningIncomplete
+	}
+	return nil
+}
+
+func (r *workspaceRoot) checkGuardedVersionReferences(ctx context.Context, guard *workspaceLifecycleGuard, workspaceID, versionID string,
+	check func(*workspaceblob.Store, workspaceblob.Tree, map[string]workspaceblob.ObjectRef, workspaceblob.ConfirmationLimits) error) (err error) {
 	if r == nil || r.store == nil || r.dir == nil || r.binding == "" {
 		return protocolError(contract.ErrorConflict, "Workspace root is not open")
 	}
@@ -44,7 +67,7 @@ func (r *workspaceRoot) prepareGuardedVersionIntegrity(ctx context.Context, guar
 		return err
 	}
 	defer func() { err = errors.Join(err, files.Close()) }()
-	if err := files.CheckCompleteTreeReferences(tree, refs, workspaceReferenceLimits()); err != nil {
+	if err := check(files, tree, refs, workspaceReferenceLimits()); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {

@@ -255,7 +255,11 @@ func TestWorkspaceNestedReferenceRecordAfterReopen(t *testing.T) {
 			}
 		}
 		refs := map[string]workspaceblob.ObjectRef{direct.OID: direct, nested.OID: nested}
-		subtree, err := files.PutTree([]workspaceblob.TreeEntry{{Name: "inside", Mode: workspaceblob.File, OID: nested.OID}}, refs)
+		subtree, err := files.PutTree([]workspaceblob.TreeEntry{
+			{Name: "inside", Mode: workspaceblob.File, OID: nested.OID},
+			// A suspected filename aliases the already reachable ordinary blob.
+			{Name: "id_ed25519", Mode: workspaceblob.File, OID: direct.OID},
+		}, refs)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -368,6 +372,33 @@ func TestWorkspaceNestedReferenceRecordAfterReopen(t *testing.T) {
 	}
 	if err := root.prepareGuardedVersionIntegrity(t.Context(), nil, workspaceID, versionID); err == nil {
 		t.Fatal("missing guard passed integrity")
+	}
+	screenGuard, err := root.acquireWorkspaceLifecycleGuard(workspaceID, workspaceLockShared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer screenGuard.Close()
+	if err := root.prepareGuardedVersionScreening(t.Context(), screenGuard, workspaceID, versionID); err != workspaceblob.ErrSuspectedCredential {
+		t.Fatal("older version did not refuse the nested suspected filename")
+	}
+	if err := root.prepareGuardedVersionScreening(t.Context(), screenGuard, workspaceID, headID); err != nil {
+		t.Fatal("ordinary newer version failed the supported screening rules")
+	}
+	if err := root.prepareGuardedVersionScreening(t.Context(), screenGuard, workspaceID, "missing-version"); err != workspaceblob.ErrScreeningIncomplete {
+		t.Fatal("unknown version did not refuse screening")
+	}
+	if err := screenGuard.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.prepareGuardedVersionScreening(t.Context(), screenGuard, workspaceID, versionID); err != workspaceblob.ErrScreeningIncomplete {
+		t.Fatal("closed guard did not refuse screening")
+	}
+	exclusive, err := root.acquireWorkspaceLifecycleGuard(workspaceID, workspaceLockExclusive)
+	if err != nil {
+		t.Fatal("screening retained storage protection")
+	}
+	if err := exclusive.Close(); err != nil {
+		t.Fatal(err)
 	}
 
 	// Damage only the nested sibling from the old version. Its full reference
