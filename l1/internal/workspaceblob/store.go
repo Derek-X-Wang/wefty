@@ -10,7 +10,9 @@
 // days and always keep the last 20 versions, retain failed-command files on a
 // side branch, refuse likely credential files by name under the design's rules,
 // and admit writes only from the owner or an authorized dispatched Attempt.
-// This blob boundary sees raw bytes only; it cannot make those policy decisions.
+// The private screening prerequisite can refuse recognized indicators during
+// a verified tree read. This blob boundary cannot make policy or authority
+// decisions.
 package workspaceblob
 
 import (

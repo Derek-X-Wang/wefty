@@ -78,7 +78,7 @@ func (s *Store) ConfirmTreeReferences(root Tree, references map[string]ObjectRef
 		}
 	}()
 	reachable, err = s.walkReferences(root, references, limits, func(kind string, ref ObjectRef, storedBytes *int64) ([]TreeEntry, error) {
-		return s.readReferencedObject(objects, kind, ref, storedBytes, true)
+		return s.readReferencedObject(objects, kind, ref, storedBytes, true, false)
 	})
 	if err != nil {
 		return nil, err
@@ -125,7 +125,11 @@ func (s *Store) CheckTreeReferences(root Tree, references map[string]ObjectRef, 
 // and keep the reference map stable. Each distinct object is read once; blob
 // bodies are discarded. This read-only check grants neither authority nor
 // durability confirmation and returns no content.
-func (s *Store) CheckCompleteTreeReferences(root Tree, references map[string]ObjectRef, limits ConfirmationLimits) (err error) {
+func (s *Store) CheckCompleteTreeReferences(root Tree, references map[string]ObjectRef, limits ConfirmationLimits) error {
+	return s.checkCompleteTreeReferences(root, references, limits, false)
+}
+
+func (s *Store) checkCompleteTreeReferences(root Tree, references map[string]ObjectRef, limits ConfirmationLimits, screen bool) (err error) {
 	if err := s.validateReferenceWalk(root, references, limits); err != nil {
 		return err
 	}
@@ -135,7 +139,7 @@ func (s *Store) CheckCompleteTreeReferences(root Tree, references map[string]Obj
 	}
 	defer func() { err = errors.Join(err, objects.Close()) }()
 	reachable, err := s.walkReferences(root, references, limits, func(kind string, ref ObjectRef, storedBytes *int64) ([]TreeEntry, error) {
-		return s.readReferencedObject(objects, kind, ref, storedBytes, false)
+		return s.readReferencedObject(objects, kind, ref, storedBytes, false, screen)
 	})
 	if err != nil {
 		return err
@@ -245,9 +249,12 @@ func (s *Store) walkReferences(root Tree, references map[string]ObjectRef, limit
 	return reachable, nil
 }
 
-func (s *Store) readReferencedObject(objects *os.Root, kind string, ref ObjectRef, storedBytes *int64, confirm bool) (entries []TreeEntry, err error) {
+func (s *Store) readReferencedObject(objects *os.Root, kind string, ref ObjectRef, storedBytes *int64, confirm, screen bool) (entries []TreeEntry, err error) {
 	if kind == "tree" && ref.Size > maxTreeBytes {
 		return nil, ErrInvalid
+	}
+	if screen && kind == "blob" && ref.Size > maxScreenedTextBytes {
+		return nil, ErrScreeningIncomplete
 	}
 	dir, err := openDirectory(objects, ref.OID[:2], false)
 	if err != nil {
@@ -256,7 +263,7 @@ func (s *Store) readReferencedObject(objects *os.Root, kind string, ref ObjectRe
 	defer func() { err = errors.Join(err, dir.Close()) }()
 	var body bytes.Buffer
 	dst := io.Writer(io.Discard)
-	if kind == "tree" {
+	if kind == "tree" || screen {
 		dst = &body
 	}
 	if err := s.read(dir, kind, ref, dst, storedBytes, confirm); err != nil {
@@ -266,6 +273,19 @@ func (s *Store) readReferencedObject(objects *os.Root, kind string, ref ObjectRe
 		entries, err = decodeTree(s.format, body.Bytes())
 		if err != nil {
 			return nil, fmt.Errorf("%w: malformed stored tree: %w", ErrIntegrity, err)
+		}
+	}
+	if screen {
+		if kind == "tree" {
+			// Every immediate name is examined, even when its child OID was
+			// already visited. Component-only rules also cover shared trees.
+			for _, entry := range entries {
+				if err := screenEntry(entry); err != nil {
+					return nil, err
+				}
+			}
+		} else if err := screenText(body.Bytes()); err != nil {
+			return nil, err
 		}
 	}
 	if confirm {
