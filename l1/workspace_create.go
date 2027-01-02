@@ -24,7 +24,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// This file is the internal creation entry for an empty Workspace. Nothing in
+// This file is the internal creation entry for a new Workspace. Nothing in
 // production calls it: there is no route, command, flag or background work, and
 // OpenStore does not install workspaceSchema, so opening, upgrading or
 // preflighting a database neither changes its format nor touches a Workspace
@@ -592,7 +592,7 @@ func (r *workspaceRoot) createEmpty(ctx context.Context, request workspaceCreate
 	if err := r.store.reconfigurationCheckpoint("workspace_create_prepared"); err != nil {
 		return workspaceCreation{}, false, err
 	}
-	return r.publishWorkspace(ctx, request, requestHash, workspaceID, tree)
+	return r.publishWorkspace(ctx, request, workspaceID, tree, nil)
 }
 
 func prepareEmptyWorkspace(root *os.Root, workspaceID string, format workspaceblob.ObjectFormat) (tree workspaceblob.Tree, err error) {
@@ -610,7 +610,69 @@ func prepareEmptyWorkspace(root *os.Root, workspaceID string, format workspacebl
 	})
 }
 
-func (r *workspaceRoot) publishWorkspace(ctx context.Context, request workspaceCreateRequest, requestHash, workspaceID string, tree workspaceblob.Tree) (workspaceCreation, bool, error) {
+// workspaceNonemptyInitialVersion describes the verified children of a fresh
+// destination's first tree and the explicit source selection for its receipt.
+// The selection is an intent identifier, not evidence of source read authority
+// or of a transfer. There is no registered caller for this publication path.
+type workspaceNonemptyInitialVersion struct {
+	sourceWorkspaceID string
+	sourceVersionID   string
+	references        map[string]workspaceblob.ObjectRef
+}
+
+// The caller must have exclusively created workspaceID with workspaceblob.Create
+// and keep that unpublished directory exclusively owned until the outcome is
+// known, as required by ConfirmTree. For a nonempty initial version, references
+// must be the exact result of ConfirmTreeReferences on that destination under
+// workspaceReferenceLimits, and remain stable throughout this call. This step
+// only publishes metadata; all filesystem preparation precedes the transaction.
+// A future transfer caller must integrate the final source authority decision
+// into the same write transaction, including before returning a replay.
+func (r *workspaceRoot) publishWorkspace(ctx context.Context, request workspaceCreateRequest, workspaceID string, tree workspaceblob.Tree, nonempty *workspaceNonemptyInitialVersion) (workspaceCreation, bool, error) {
+	requestHash, err := request.hash()
+	if err != nil {
+		return workspaceCreation{}, false, err
+	}
+	versionID := newID("workspace_version")
+	var referenceData []byte
+	if nonempty != nil {
+		if !workspaceLifecycleIDPattern.MatchString(workspaceID) || !workspaceLifecycleIDPattern.MatchString(nonempty.sourceWorkspaceID) ||
+			workspaceID == nonempty.sourceWorkspaceID || !validWorkspaceText(nonempty.sourceVersionID) {
+			return workspaceCreation{}, false, protocolError(contract.ErrorInvalidRequest, "fresh destination and exact source Workspace version are required")
+		}
+		record := workspaceNonemptyReferenceRecord{
+			WorkspaceID: workspaceID, VersionID: versionID, RootBinding: r.binding,
+			ObjectFormat: request.ObjectFormat, Tree: tree, ChildCount: len(nonempty.references), References: nonempty.references,
+		}
+		referenceData, err = record.encode()
+		if err != nil {
+			return workspaceCreation{}, false, err
+		}
+		// Stable across separately prepared fresh directories. Keep the empty
+		// creation hash unchanged, and scope the nonempty intent to the creator,
+		// exact source selection and confirmed content, not the new IDs.
+		payload, err := json.Marshal(struct {
+			Kind              string                             `json:"kind"`
+			CreationHash      string                             `json:"creation_hash"`
+			Creator           string                             `json:"creator"`
+			SourceWorkspaceID string                             `json:"source_workspace_id"`
+			SourceVersionID   string                             `json:"source_version_id"`
+			Tree              workspaceblob.Tree                 `json:"tree"`
+			References        map[string]workspaceblob.ObjectRef `json:"references"`
+		}{
+			Kind: "workspace-nonempty-creation-v1", CreationHash: requestHash, Creator: request.Owner,
+			SourceWorkspaceID: nonempty.sourceWorkspaceID, SourceVersionID: nonempty.sourceVersionID,
+			Tree: tree, References: nonempty.references,
+		})
+		if err != nil {
+			return workspaceCreation{}, false, internalError(err, "encode Workspace nonempty creation request")
+		}
+		sum := sha256.Sum256(payload)
+		requestHash = hex.EncodeToString(sum[:])
+	} else if tree.Size != 0 {
+		return workspaceCreation{}, false, protocolError(contract.ErrorConflict, "nonempty Workspace creation requires verified references")
+	}
+
 	s := r.store
 	write, err := s.beginWriteTransaction(ctx, nil)
 	if err != nil {
@@ -631,7 +693,7 @@ func (r *workspaceRoot) publishWorkspace(ctx context.Context, request workspaceC
 	}
 	creation := workspaceCreation{
 		WorkspaceID: workspaceID, Owner: request.Owner, Name: request.Name, ObjectFormat: request.ObjectFormat,
-		VersionID: newID("workspace_version"), Tree: tree, HeadRevision: 1, CreatedAt: write.at,
+		VersionID: versionID, Tree: tree, HeadRevision: 1, CreatedAt: write.at,
 	}
 	result, err := json.Marshal(creation)
 	if err != nil {
@@ -641,20 +703,34 @@ func (r *workspaceRoot) publishWorkspace(ctx context.Context, request workspaceC
 	// Inspect the schema in the publishing transaction before inserting any
 	// rows. The old version layout supports creation but cannot record verified
 	// completeness. Any insert error still aborts the whole transaction.
-	columns, err := sqliteTableColumns(write.ctx, write.tx, "workspace_versions")
-	if err != nil {
-		return workspaceCreation{}, false, internalError(err, "inspect Workspace version schema")
-	}
 	versionStatement := `INSERT INTO workspace_versions(workspace_id, version_id, tree_oid, tree_sha256, tree_bytes, writer, created_ns, verified_empty_root_binding)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?)`
-	versionArguments := []any{creation.WorkspaceID, creation.VersionID, tree.OID, tree.SHA256, tree.Size, creation.Owner, now, binding}
-	if !slices.Contains(columns, "verified_empty_root_binding") {
-		if !slices.Equal(columns, []string{"workspace_id", "version_id", "parent_version_id", "tree_oid", "tree_sha256", "tree_bytes", "writer", "created_ns"}) {
-			return workspaceCreation{}, false, internalError(fmt.Errorf("unexpected Workspace version columns: %v", columns), "inspect Workspace version schema")
+	versionArguments := []any{creation.WorkspaceID, creation.VersionID, tree.OID, tree.SHA256, tree.Size, creation.Owner, now}
+	if nonempty != nil {
+		supported, err := write.decisionReads().workspaceReferenceSchema(write.ctx)
+		if err != nil {
+			return workspaceCreation{}, false, err
 		}
-		versionStatement = `INSERT INTO workspace_versions(workspace_id, version_id, tree_oid, tree_sha256, tree_bytes, writer, created_ns)
-			VALUES(?, ?, ?, ?, ?, ?, ?)`
-		versionArguments = versionArguments[:len(versionArguments)-1]
+		if !supported {
+			return workspaceCreation{}, false, protocolError(contract.ErrorConflict, "Workspace schema has no nonempty reference records")
+		}
+		versionStatement = `INSERT INTO workspace_versions(workspace_id, version_id, tree_oid, tree_sha256, tree_bytes, writer, created_ns, verified_nonempty_references)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?)`
+		versionArguments = append(versionArguments, referenceData)
+	} else {
+		columns, err := sqliteTableColumns(write.ctx, write.tx, "workspace_versions")
+		if err != nil {
+			return workspaceCreation{}, false, internalError(err, "inspect Workspace version schema")
+		}
+		if slices.Contains(columns, "verified_empty_root_binding") {
+			versionArguments = append(versionArguments, binding)
+		} else {
+			if !slices.Equal(columns, []string{"workspace_id", "version_id", "parent_version_id", "tree_oid", "tree_sha256", "tree_bytes", "writer", "created_ns"}) {
+				return workspaceCreation{}, false, internalError(fmt.Errorf("unexpected Workspace version columns: %v", columns), "inspect Workspace version schema")
+			}
+			versionStatement = `INSERT INTO workspace_versions(workspace_id, version_id, tree_oid, tree_sha256, tree_bytes, writer, created_ns)
+				VALUES(?, ?, ?, ?, ?, ?, ?)`
+		}
 	}
 	for _, insert := range []struct {
 		record, statement string
