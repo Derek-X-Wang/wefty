@@ -123,6 +123,50 @@ func waitExecStorageEmpty(t *testing.T, root string) {
 	}
 }
 
+// execRemovalProgress is a bounded, non-atomic snapshot of the blocked-removal
+// fixture's own paths, taken after its wait failed. It reports only fixed
+// labels, counts and booleans, and does not say why the wait failed.
+func execRemovalProgress(observed, storage, stderr string) string {
+	// count reports how many of a directory's first 64 entries have each prefix.
+	count := func(dir string, prefixes ...string) (found []int, readable, truncated bool) {
+		found = make([]int, len(prefixes))
+		folder, err := os.Open(dir)
+		if err != nil {
+			return found, false, false
+		}
+		defer folder.Close()
+		entries, err := folder.ReadDir(65)
+		if err != nil && err != io.EOF {
+			return found, false, false
+		}
+		if len(entries) > 64 {
+			entries, truncated = entries[:64], true
+		}
+		for _, entry := range entries {
+			for i, prefix := range prefixes {
+				if strings.HasPrefix(entry.Name(), prefix) {
+					found[i]++
+				}
+			}
+		}
+		return found, true, truncated
+	}
+	_, err := os.Lstat(observed)
+	hook, readable, truncated := count(filepath.Dir(observed), filepath.Base(observed)+".")
+	report := fmt.Sprintf("removal fixture snapshot: observed=%t partial=%d hook_readable=%t hook_truncated=%t warnings=%d retirement_warning=%t storage_known=%t",
+		err == nil, hook[0], readable, truncated, strings.Count(stderr, "wefty: warning:"),
+		strings.Contains(stderr, "snapshot cleanup failed at"), storage != "")
+	if storage == "" {
+		return report
+	}
+	_, err = os.Lstat(storage)
+	base := filepath.Base(storage)
+	found, readable, truncated := count(filepath.Dir(storage), ".wefty-trash-"+base+"-", ".wefty-sweep-pending-"+base+"-",
+		".wefty-delete-.wefty-trash-"+base+"-", ".wefty-delete-pending-")
+	return report + fmt.Sprintf(" original_present=%t original_absent=%t trash=%d deferred=%d helper_marker=%d helper_pending=%d root_readable=%t root_truncated=%t",
+		err == nil, os.IsNotExist(err), found[0], found[1], found[2], found[3], readable, truncated)
+}
+
 func TestExecSlowRemovalSurvivesAttemptEnd(t *testing.T) {
 	observed, release := blockExecRemoval(t)
 	stack := newExecStack(t, execTestIdleLimit)
@@ -136,7 +180,20 @@ func TestExecSlowRemovalSurvivesAttemptEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("exec with a blocked removal: %v, %s", err, stderr.String())
 	}
+	reached := false
+	defer func() {
+		if reached {
+			return
+		}
+		var params execParams
+		if len(stack.requests) > 0 {
+			// An unreadable request leaves the storage reported as unknown.
+			_ = json.Unmarshal(stack.requests[0].Params, &params)
+		}
+		t.Log(execRemovalProgress(observed, params.Storage, stderr.String()))
+	}()
 	waitExecPath(t, observed, true)
+	reached = true
 	// Starting a real run takes as long as the host allows, so the whole
 	// command has no fixed bound. The run must not wait on the deletion: count
 	// only from the blocked delete step, against the old ten-second wait (#1617).
