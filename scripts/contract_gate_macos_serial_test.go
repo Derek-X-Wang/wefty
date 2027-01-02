@@ -18,11 +18,13 @@ import (
 func TestContractGateMacOSSerialJob(t *testing.T) {
 	contract, payload := readWorkflow(t, "../.github/workflows/contract-gate.yml")
 	wantOn := map[string]any{
-		"pull_request": map[string]any{"branches": []any{"main"}},
-		"push":         map[string]any{"branches": []any{"main"}},
+		"pull_request":  map[string]any{"branches": []any{"main"}},
+		"push":          map[string]any{"branches": []any{"main"}},
+		"schedule":      []any{map[string]any{"cron": "17 9 * * *"}},
+		"workflow_call": nil,
 	}
 	if !maps.Equal(contract.Permissions, map[string]string{"contents": "read"}) || !reflect.DeepEqual(contract.On, wantOn) {
-		t.Fatal("contract gate must keep its PR/main triggers and read-only permissions")
+		t.Fatal("contract gate must keep its PR/main/nightly/called triggers and read-only permissions")
 	}
 	var workflow struct {
 		Jobs map[string]struct {

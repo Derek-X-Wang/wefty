@@ -5,13 +5,20 @@ on:
     branches: [main]
   push:
     branches: [main]
+  # Nightly full run of the default branch.
+  schedule:
+    - cron: "17 9 * * *"
+  # pre-release-gate.yml calls this after its preflight.
+  workflow_call:
 
 permissions:
   contents: read
 
+# Nightly and pre-release runs share one group, so only one of them runs at a
+# time and a merge to main cancels neither.
 concurrency:
-  group: contract-gate-${{ github.ref }}
-  cancel-in-progress: true
+  group: contract-gate-${{ (github.event_name == 'pull_request' || github.event_name == 'push') && github.ref || 'full' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
   acceptance-image:

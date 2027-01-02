@@ -1,0 +1,66 @@
+name: pre-release-gate
+
+# The manual full run before a release. preflight runs first, and the full
+# gate (contract-gate.yml, same commit) starts only if it passes.
+#
+# This stops mistakes, not a writer: a copy of this file on another ref can
+# drop the check. Accept a run as release evidence only if it is this workflow,
+# on main, with the release commit as its head SHA, and pre-release-pass is
+# successful.
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Full 40-character SHA of the release commit; it must be the tip of main
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# One pre-release run at a time; a running one is never cancelled.
+concurrency:
+  group: pre-release-gate
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require protected main at the requested commit
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          REF: ${{ github.ref }}
+          REF_PROTECTED: ${{ github.ref_protected }}
+        run: |
+          set -eu
+          echo "ref=$REF protected=$REF_PROTECTED expected=$EXPECTED_SHA running=$GITHUB_SHA"
+          test "$REF" = refs/heads/main
+          test "$REF_PROTECTED" = true
+          test "$EXPECTED_SHA" = "$GITHUB_SHA"
+
+  # No `if`: a failed, cancelled or skipped preflight skips every full lane.
+  full:
+    name: full
+    needs: [preflight]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/contract-gate.yml
+
+  pre-release-pass:
+    name: pre-release-pass
+    needs: [preflight, full]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce preflight and full gate results
+        env:
+          PREFLIGHT_RESULT: ${{ needs.preflight.result }}
+          FULL_RESULT: ${{ needs.full.result }}
+        run: |
+          set -eu
+          echo "preflight=$PREFLIGHT_RESULT full=$FULL_RESULT"
+          test "$PREFLIGHT_RESULT" = success
+          test "$FULL_RESULT" = success
